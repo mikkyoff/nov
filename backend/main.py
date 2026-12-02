@@ -14,8 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from BinaryOptionsToolsV2 import PocketOptionAsync
 
 SSID = os.environ.get("POCKET_OPTION_SSID")
-SYMBOLS = ["EURHUF_otc", "EURUSD_otc"]
-PERIOD = 60            # 1-minute candles
+SYMBOLS = ["AUDUSD_otc", "EURCHF_otc"]
+PERIOD = 300            # 5-minute candles (300 seconds)
 N_CLOSED = 98
 
 candle_store = {s: [] for s in SYMBOLS}
@@ -45,12 +45,11 @@ async def sync_server_time(client: PocketOptionAsync):
         print(f"[TimeSync] Failed to sync server time: {e}")
 
 async def stream_candles(client: PocketOptionAsync, symbol: str):
-    print(f"[{symbol}] starting get_candles_live stream...")
+    print(f"[{symbol}] starting get_candles_live stream for 5m candles...")
     try:
         async for closed_candles, forming_candle in client.get_candles_live(
-            symbol, period=PERIOD, hours=2.0, max_rows=N_CLOSED
+            symbol, period=PERIOD, hours=48.0, max_rows=N_CLOSED
         ):
-            # closed_candles is a list of dicts (already closed)
             if closed_candles:
                 converted = []
                 for c in closed_candles[-N_CLOSED:]:
@@ -69,7 +68,6 @@ async def stream_candles(client: PocketOptionAsync, symbol: str):
                     })
                 candle_store[symbol] = converted
 
-            # Broadcast both history and forming candle
             msg = json.dumps({
                 "symbol": symbol,
                 "history": candle_store[symbol],
