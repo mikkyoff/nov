@@ -15,13 +15,11 @@ from BinaryOptionsToolsV2 import PocketOptionAsync
 
 SSID = os.environ.get("POCKET_OPTION_SSID")
 SYMBOLS = ["AUDUSD_otc", "EURCHF_otc"]
-PERIOD = 300            # 5-minute candles
-N_CLOSED = 98
-TIME_OFFSET = 7200      # 2-hour correction for broker time bug
+PERIOD = 15            # 15-second candles
+N_CLOSED = 100         # Keep the last 100 closed candles
 
 candle_store = {s: [] for s in SYMBOLS}
 subscribers: list[WebSocket] = []
-client_instance = None
 server_time_offset = 0.0
 
 async def sync_server_time(client: PocketOptionAsync):
@@ -39,152 +37,145 @@ async def sync_server_time(client: PocketOptionAsync):
             server_ts /= 1000.0
             
         local_ts = time.time()
-        server_time_offset = server_ts - local_ts
-        print(f"[TimeSync] Offset: {server_time_offset:.3f}s (applying {TIME_OFFSET}s correction)")
+        offset = server_ts - local_ts
+        
+        if abs(offset) > 43200:
+            print(f"[TimeSync] Ignoring unrealistic offset: {offset}s. Defaulting to 0.")
+            server_time_offset = 0.0
+        else:
+            server_time_offset = offset
+            print(f"[TimeSync] Offset calculated: {server_time_offset:.3f} seconds")
+            
     except Exception as e:
-        print(f"[TimeSync] Failed: {e}")
+        print(f"[TimeSync] Failed to sync server time: {e}. Defaulting to local time.")
 
-async def stream_candles(client: PocketOptionAsync, symbol: str):
-    print(f"[{symbol}] starting get_candles_live stream with 2h correction...")
-    try:
-        async for closed_candles, forming_candle in client.get_candles_live(
-            symbol, period=PERIOD, hours=48.0, max_rows=N_CLOSED
-        ):
-            if closed_candles:
-                converted = []
-                for c in closed_candles[-N_CLOSED:]:
-                    t = c.get("time")
-                    if isinstance(t, str):
-                        dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
-                        epoch = int(dt.timestamp()) - TIME_OFFSET
-                    else:
-                        epoch = int(t) - TIME_OFFSET
+async def stream_and_build_ticks(client: PocketOptionAsync, symbol: str):
+    print(f"[{symbol}] starting raw tick stream with 15s alignment...")
+    
+    current_bucket = None
+    forming_candle = None
+
+    while True:
+        try:
+            stream = await client.subscribe_symbol(symbol)
+            
+            async for tick in stream:
+                now_ts = time.time() + server_time_offset
+                bucket_start = int(now_ts // PERIOD) * PERIOD
+                
+                price = float(tick.get("close", tick.get("price", 0.0)))
+                if price == 0.0:
+                    continue
+                
+                if current_bucket is None:
+                    current_bucket = bucket_start
+                    forming_candle = {
+                        "time": bucket_start,
+                        "open": price, "high": price, "low": price, "close": price
+                    }
+                
+                elif bucket_start > current_bucket:
+                    store = candle_store[symbol]
+                    store.append(forming_candle)
+                    if len(store) > N_CLOSED:
+                        store.pop(0)
                     
-                    converted.append({
-                        "time": epoch,
-                        "open": float(c["open"]),
-                        "high": float(c["high"]),
-                        "low": float(c["low"]),
-                        "close": float(c["close"]),
-                    })
-                candle_store[symbol] = converted
-                if len(converted) > 0 and not candle_store.get(f"{symbol}_logged"):
-                    print(f"[{symbol}] Sample corrected candle: {converted[-1]}")
-                    candle_store[f"{symbol}_logged"] = True
+                    current_bucket = bucket_start
+                    forming_candle = {
+                        "time": bucket_start,
+                        "open": price, "high": price, "low": price, "close": price
+                    }
+                    
+                else:
+                    forming_candle["high"] = max(forming_candle["high"], price)
+                    forming_candle["low"] = min(forming_candle["low"], price)
+                    forming_candle["close"] = price
 
-            # Apply 2h correction to the forming candle
-            corrected_forming = None
-            if forming_candle:
-                corrected_forming = forming_candle.copy()
-                if "time" in corrected_forming:
-                    t = corrected_forming["time"]
-                    if isinstance(t, str):
-                        dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
-                        corrected_forming["time"] = int(dt.timestamp()) - TIME_OFFSET
-                    else:
-                        corrected_forming["time"] = int(t) - TIME_OFFSET
+                msg = json.dumps({
+                    "symbol": symbol, 
+                    "history": candle_store[symbol],
+                    "forming": forming_candle
+                })
+                for ws in subscribers[:]:
+                    try:
+                        await ws.send_text(msg)
+                    except Exception:
+                        if ws in subscribers:
+                            subscribers.remove(ws)
+                            
+                await asyncio.sleep(0.01)
+                
+        except Exception as e:
+            print(f"[{symbol}] stream error: {e!r}. Reconnecting in 5 seconds...")
+            await asyncio.sleep(5)
 
-            msg = json.dumps({
-                "symbol": symbol,
-                "history": candle_store[symbol],
-                "forming": corrected_forming,
-            })
-            for ws in subscribers[:]:
-                try:
-                    await ws.send_text(msg)
-                except Exception:
-                    if ws in subscribers:
-                        subscribers.remove(ws)
-
-            await asyncio.sleep(0.1)
-
-    except Exception as e:
-        print(f"[{symbol}] stream error: {e!r}")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global client_instance
     if not SSID:
         raise RuntimeError("POCKET_OPTION_SSID environment variable is not set")
-
+    
     async with PocketOptionAsync(SSID) as client:
-        client_instance = client
-        print("[lifespan] Connected. Waiting for assets...")
+        print("[lifespan] Connected. Waiting for assets to load...")
+        
         try:
             await client.wait_for_assets()
         except Exception as e:
             print(f"[lifespan] wait_for_assets warning: {e}")
-
+            
         await sync_server_time(client)
 
-        tasks = [asyncio.create_task(stream_candles(client, s)) for s in SYMBOLS]
-        print("[lifespan] streams started")
+        tasks = [asyncio.create_task(stream_and_build_ticks(client, s)) for s in SYMBOLS]
+        print("[lifespan] 15s tick streams started")
+        
         yield
+        
         for t in tasks:
             t.cancel()
         print("[lifespan] shutdown")
 
-app = FastAPI(lifespan=lifespan)
 
-@app.get("/time-check")
-async def time_check():
-    if client_instance is None:
-        return JSONResponse({"error": "Client not connected"}, status_code=503)
-    try:
-        broker_time = await client_instance.get_server_time()
-        if isinstance(broker_time, datetime):
-            broker_ts = broker_time.timestamp()
-        elif isinstance(broker_time, (int, float)):
-            broker_ts = float(broker_time)
-        else:
-            broker_ts = float(str(broker_time))
-        if broker_ts > 1e11:
-            broker_ts /= 1000.0
-        local_ts = time.time()
-        diff = broker_ts - local_ts
-        return JSONResponse({
-            "broker_epoch": broker_ts,
-            "broker_utc": datetime.fromtimestamp(broker_ts, tz=timezone.utc).isoformat(),
-            "local_epoch": local_ts,
-            "local_utc": datetime.fromtimestamp(local_ts, tz=timezone.utc).isoformat(),
-            "difference_seconds": round(diff, 3),
-            "correction_applied": TIME_OFFSET,
-            "corrected_broker_epoch": broker_ts - TIME_OFFSET,
-            "corrected_broker_utc": datetime.fromtimestamp(broker_ts - TIME_OFFSET, tz=timezone.utc).isoformat(),
-        })
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health():
     return JSONResponse({
-        "status": "ok",
+        "status": "ok", 
         "time_offset": round(server_time_offset, 3),
-        "correction": TIME_OFFSET,
-        "symbols": {s: len(candle_store[s]) for s in SYMBOLS if isinstance(candle_store[s], list)},
+        "symbols": {s: len(candle_store[s]) for s in SYMBOLS}
     })
 
 @app.get("/ip-info")
 async def ip_info():
     try:
-        async with httpx.AsyncClient() as c:
-            r = await c.get("https://ipinfo.io/json", timeout=10.0)
-            return JSONResponse(content=r.json())
+        async with httpx.AsyncClient() as client_http:
+            resp = await client_http.get("https://ipinfo.io/json", timeout=10.0)
+            return JSONResponse(content=resp.json())
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
 @app.get("/speedtest")
 async def run_speedtest():
     try:
-        r = subprocess.run(["speedtest-cli", "--json"], capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            return JSONResponse(content={"error": "Speedtest failed"}, status_code=500)
-        data = json.loads(r.stdout)
+        result = subprocess.run(
+            ["speedtest-cli", "--json"], 
+            capture_output=True, 
+            text=True, 
+            timeout=60
+        )
+        if result.returncode != 0:
+            return JSONResponse(content={"error": "Speedtest failed", "details": result.stderr}, status_code=500)
+        
+        data = json.loads(result.stdout)
         return JSONResponse(content={
             "download_mbps": round(data["download"] / 1_000_000, 2),
             "upload_mbps": round(data["upload"] / 1_000_000, 2),
             "ping_ms": data["ping"],
+            "isp": data["client"].get("isp", "Unknown"),
+            "ip": data["client"].get("ip", "Unknown")
         })
+    except subprocess.TimeoutExpired:
+        return JSONResponse(content={"error": "Speedtest timed out"}, status_code=504)
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
@@ -195,9 +186,9 @@ async def ping_pocket():
     for host in hosts:
         try:
             start = time.time()
-            s = socket.create_connection((host, 443), timeout=5)
+            sock = socket.create_connection((host, 443), timeout=5)
             end = time.time()
-            s.close()
+            sock.close()
             results[host] = round((end - start) * 1000, 2)
         except Exception as e:
             results[host] = f"Failed: {e}"
@@ -209,11 +200,10 @@ async def ws_endpoint(ws: WebSocket):
     subscribers.append(ws)
     try:
         for symbol in SYMBOLS:
-            history = candle_store[symbol] if isinstance(candle_store[symbol], list) else []
             await ws.send_text(json.dumps({
-                "symbol": symbol,
-                "history": history,
-                "forming": None,
+                "symbol": symbol, 
+                "history": candle_store[symbol],
+                "forming": None
             }))
         while True:
             await ws.receive_text()
