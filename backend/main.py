@@ -16,14 +16,13 @@ from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync, PocketOption
 SSID = os.environ.get("POCKET_OPTION_SSID")
 SYMBOLS = ["EURHUF_otc", "EURUSD_otc"]
 PERIOD = 15            # 15-second candles
-N_CLOSED = 10          # last N closed candles to keep
+N_CLOSED = 50          # Requested 50 closed candles
 
 candle_store = {s: [] for s in SYMBOLS}
 subscribers: list[WebSocket] = []
 server_time_offset = 0.0 
 
 async def sync_server_time(client: PocketOptionAsync):
-    """Calculate the offset between local time and PocketOption server time."""
     global server_time_offset
     try:
         server_time = await client.get_server_time()
@@ -42,7 +41,6 @@ async def sync_server_time(client: PocketOptionAsync):
         offset = server_ts - local_ts
         
         if abs(offset) > 43200:
-            print(f"[TimeSync] Ignoring unrealistic offset: {offset}s. Defaulting to 0.")
             server_time_offset = 0.0
         else:
             server_time_offset = offset
@@ -51,63 +49,128 @@ async def sync_server_time(client: PocketOptionAsync):
     except Exception as e:
         print(f"[TimeSync] Failed to sync server time: {e}. Defaulting to local time.")
 
-async def stream_and_build_ticks(client: PocketOptionAsync, symbol: str):
-    print(f"[{symbol}] starting raw tick stream with manual 15s alignment...")
-    
-    current_bucket = None
-    forming_candle = None
-
+async def fetch_historical_candles(client: PocketOptionAsync, symbol: str):
+    """Uses the pagination logic to pull the last 50 closed candles."""
+    print(f"[{symbol}] fetching historical candles via get_candles_advanced...")
     try:
-        stream = await client.subscribe_symbol(symbol)
-        
-        async for tick in stream:
-            now_ts = time.time() + server_time_offset
-            bucket_start = int(now_ts // PERIOD) * PERIOD
-            
-            price = float(tick.get("close", tick.get("price", 0.0)))
-            if price == 0.0:
-                continue
-            
-            if current_bucket is None:
-                current_bucket = bucket_start
-                forming_candle = {
-                    "time": bucket_start,
-                    "open": price, "high": price, "low": price, "close": price
-                }
-            
-            elif bucket_start > current_bucket:
-                store = candle_store[symbol]
-                store.append(forming_candle)
-                if len(store) > N_CLOSED:
-                    store.pop(0)
-                
-                current_bucket = bucket_start
-                forming_candle = {
-                    "time": bucket_start,
-                    "open": price, "high": price, "low": price, "close": price
-                }
-                
-            else:
-                forming_candle["high"] = max(forming_candle["high"], price)
-                forming_candle["low"] = min(forming_candle["low"], price)
-                forming_candle["close"] = price
+        server_time = await client.get_server_time()
+        if isinstance(server_time, datetime):
+            server_time = server_time.timestamp()
+        if server_time > 1e11:
+            server_time /= 1000.0
 
-            msg = json.dumps({
-                "symbol": symbol, 
-                "history": candle_store[symbol],
-                "forming": forming_candle
+        # We want 50 candles. We will fetch in chunks of 25 to be safe.
+        chunk_size = 25
+        total_candles = []
+        loops = (N_CLOSED // chunk_size) + 1
+
+        for _ in range(loops):
+            server_time -= chunk_size * PERIOD
+            if server_time < 0:
+                break
+            
+            # get_candles_advanced(asset, period, offset, time)
+            candles = await client.get_candles_advanced(symbol, PERIOD, chunk_size * PERIOD, int(server_time))
+            
+            if candles:
+                total_candles = candles + total_candles
+                
+        # Format to Lightweight Charts format and take the last 50
+        formatted = []
+        for c in total_candles[-N_CLOSED:]:
+            t = c.get("time")
+            if isinstance(t, str):
+                # Handle "2024-01-01 10:00:00" string
+                dt = datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                epoch = int(dt.timestamp())
+            else:
+                epoch = int(t)
+                
+            formatted.append({
+                "time": epoch,
+                "open": float(c["open"]),
+                "high": float(c["high"]),
+                "low": float(c["low"]),
+                "close": float(c["close"]),
             })
+            
+        if formatted:
+            candle_store[symbol] = formatted
+            print(f"[{symbol}] Successfully loaded {len(formatted)} historical closed candles.")
+            
+            # Broadcast the history immediately to any listening frontend
+            msg = json.dumps({"symbol": symbol, "history": candle_store[symbol], "forming": None})
             for ws in subscribers[:]:
                 try:
                     await ws.send_text(msg)
                 except Exception:
                     if ws in subscribers:
                         subscribers.remove(ws)
-                        
-            await asyncio.sleep(0.01)
+        else:
+            print(f"[{symbol}] No historical candles returned.")
 
     except Exception as e:
-        print(f"[{symbol}] stream error: {e!r}")
+        print(f"[{symbol}] Historical fetch error: {e!r}")
+
+async def stream_and_build_ticks(client: PocketOptionAsync, symbol: str):
+    print(f"[{symbol}] starting raw tick stream with manual 15s alignment...")
+    
+    current_bucket = None
+    forming_candle = None
+
+    while True:
+        try:
+            stream = await client.subscribe_symbol(symbol)
+            
+            async for tick in stream:
+                now_ts = time.time() + server_time_offset
+                bucket_start = int(now_ts // PERIOD) * PERIOD
+                
+                price = float(tick.get("close", tick.get("price", 0.0)))
+                if price == 0.0:
+                    continue
+                
+                if current_bucket is None:
+                    current_bucket = bucket_start
+                    forming_candle = {
+                        "time": bucket_start,
+                        "open": price, "high": price, "low": price, "close": price
+                    }
+                
+                elif bucket_start > current_bucket:
+                    store = candle_store[symbol]
+                    store.append(forming_candle)
+                    if len(store) > N_CLOSED:
+                        store.pop(0)
+                    
+                    current_bucket = bucket_start
+                    forming_candle = {
+                        "time": bucket_start,
+                        "open": price, "high": price, "low": price, "close": price
+                    }
+                    
+                else:
+                    forming_candle["high"] = max(forming_candle["high"], price)
+                    forming_candle["low"] = min(forming_candle["low"], price)
+                    forming_candle["close"] = price
+
+                msg = json.dumps({
+                    "symbol": symbol, 
+                    "history": candle_store[symbol],
+                    "forming": forming_candle
+                })
+                for ws in subscribers[:]:
+                    try:
+                        await ws.send_text(msg)
+                    except Exception:
+                        if ws in subscribers:
+                            subscribers.remove(ws)
+                            
+                await asyncio.sleep(0.01)
+                
+        except Exception as e:
+            print(f"[{symbol}] stream error: {e!r}. Reconnecting in 5 seconds...")
+            await asyncio.sleep(5)
 
 
 @asynccontextmanager
@@ -125,6 +188,10 @@ async def lifespan(app: FastAPI):
             
         await sync_server_time(client)
 
+        # 1. Fetch Historical Candles First
+        await asyncio.gather(*[fetch_historical_candles(client, s) for s in SYMBOLS])
+
+        # 2. Start Live Tick Streams
         tasks = [asyncio.create_task(stream_and_build_ticks(client, s)) for s in SYMBOLS]
         print("[lifespan] manual alignment streams started")
         
@@ -137,7 +204,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-
 @app.get("/health")
 async def health():
     return JSONResponse({
@@ -145,7 +211,6 @@ async def health():
         "time_offset": round(server_time_offset, 3),
         "symbols": {s: len(candle_store[s]) for s in SYMBOLS}
     })
-
 
 @app.get("/ip-info")
 async def ip_info():
@@ -155,7 +220,6 @@ async def ip_info():
             return JSONResponse(content=resp.json())
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
-
 
 @app.get("/speedtest")
 async def run_speedtest():
@@ -182,15 +246,9 @@ async def run_speedtest():
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
-
 @app.get("/ping-pocket")
 async def ping_pocket():
-    """Pings PocketOption's WebSocket servers to check latency."""
-    hosts = [
-        "api-eu.po.market",
-        "api-us-south.po.market",
-        "api-msk.po.market"
-    ]
+    hosts = ["api-eu.po.market", "api-us-south.po.market", "api-msk.po.market"]
     results = {}
     for host in hosts:
         try:
@@ -202,40 +260,6 @@ async def ping_pocket():
         except Exception as e:
             results[host] = f"Failed: {e}"
     return JSONResponse(content=results)
-
-
-@app.get("/test-trade")
-async def test_trade():
-    """Executes a 15s SELL trade and checks the result."""
-    if not SSID:
-        return JSONResponse(content={"error": "SSID missing"}, status_code=500)
-    
-    def _do_trade():
-        api = PocketOption(SSID)
-        time.sleep(3) # Let it connect
-        
-        print("[TradeTest] Placing 15s SELL trade...")
-        trade = api.sell(asset="EURGBP_otc", amount=1.0, time=15, check_win=False)
-        trade_id = trade['ticket']
-        print(f"[TradeTest] Trade placed: {trade_id}. Waiting 20s...")
-        
-        time.sleep(20)
-        
-        print("[TradeTest] Checking result...")
-        result = api.check_win(trade_id)
-        return result
-
-    try:
-        result = await asyncio.to_thread(_do_trade)
-        return JSONResponse(content={
-            "status": "success",
-            "result": result.get('result'),
-            "profit": result.get('profit'),
-            "full_response": result
-        })
-    except Exception as e:
-        return JSONResponse(content={"status": "error", "details": str(e)}, status_code=500)
-
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
@@ -253,6 +277,5 @@ async def ws_endpoint(ws: WebSocket):
     except WebSocketDisconnect:
         if ws in subscribers:
             subscribers.remove(ws)
-
 
 app.mount("/", StaticFiles(directory="frontend", html=True), name="static")
