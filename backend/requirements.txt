@@ -2,6 +2,6 @@ fastapi
 uvicorn[standard]
 websockets
 pandas
-BinaryOptionsToolsV2
 httpx
 speedtest-cli
+git+https://gitlab.chipatrade.com/chipadevorg/BinaryOptionsTools-v2.git@master#subdirectory=python
