@@ -11,6 +11,7 @@
     .chart-panel { flex: 1; display: flex; flex-direction: column; position: relative; }
     .chart-title { padding: 8px 12px; font-size: 14px; border-bottom: 1px solid #2a2e39; }
     .chart { flex: 1; }
+    .status-bar { font-size: 12px; color: #787b86; padding: 4px 12px; }
   </style>
 </head>
 <body>
@@ -18,11 +19,11 @@
 <div class="container">
   <div class="chart-panel">
     <div class="chart-title">AUDUSD_otc · 5m</div>
-    <div id="chart1" class="chart"></div>
+    <div class="chart" id="chart1"></div>
   </div>
   <div class="chart-panel">
     <div class="chart-title">EURCHF_otc · 5m</div>
-    <div id="chart2" class="chart"></div>
+    <div class="chart" id="chart2"></div>
   </div>
 </div>
 <script>
@@ -48,6 +49,34 @@
   c1.chart.timeScale().fitContent();
   c2.chart.timeScale().fitContent();
 
+  // Helper: Force data into valid Lightweight Charts format
+  function formatCandle(c) {
+    if (!c) return null;
+    // Handle case-insensitivity or missing keys
+    const rawTime = c.time ?? c.Time ?? c.timestamp ?? c.Timestamp;
+    const open = c.open ?? c.Open ?? c.o;
+    const high = c.high ?? c.High ?? c.h;
+    const low = c.low ?? c.Low ?? c.l;
+    const close = c.close ?? c.Close ?? c.c ?? c.price; // 'price' fallback for ticks
+
+    let epoch = rawTime;
+    if (typeof rawTime === 'string') {
+      // If it's a string like "2026-12-02 21:00:00"
+      epoch = Math.floor(new Date(rawTime.replace(' ', 'T') + 'Z').getTime() / 1000);
+    } else if (rawTime > 1e11) {
+      // If it's in milliseconds
+      epoch = Math.floor(rawTime / 1000);
+    }
+
+    return {
+      time: epoch,
+      open: parseFloat(open),
+      high: parseFloat(high),
+      low: parseFloat(low),
+      close: parseFloat(close),
+    };
+  }
+
   const ws = new WebSocket(`wss://${location.host}/ws`);
 
   ws.onopen = () => { document.getElementById('status').innerText = "Connected. Streaming..."; };
@@ -58,11 +87,19 @@
     const sym = msg.symbol;
     if (!series[sym]) return;
 
+    // Process history
     if (msg.history && msg.history.length > 0) {
-      series[sym].setData(msg.history);
+      const formattedHistory = msg.history.map(formatCandle).filter(c => c && !isNaN(c.close));
+      series[sym].setData(formattedHistory);
+      // console.log(`[${sym}] History loaded:`, formattedHistory.length, "candles");
     }
+
+    // Process forming candle
     if (msg.forming) {
-      series[sym].update(msg.forming);
+      const formattedForming = formatCandle(msg.forming);
+      if (formattedForming && !isNaN(formattedForming.close)) {
+        series[sym].update(formattedForming);
+      }
     }
   };
 </script>
