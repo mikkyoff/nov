@@ -8,6 +8,7 @@ import socket
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+import pandas as pd
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,66 +16,74 @@ from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
 
 SSID = os.environ.get("POCKET_OPTION_SSID")
 SYMBOLS = ["EURHUF_otc", "EURUSD_otc"]
-PERIOD = 60            # 1-minute timeframe
-N_CLOSED = 100         # Pull 100 closed candles
-CANDLE_IT = 10         # Fetch in chunks of 10
+N_CLOSED = 98          # Pull the last 98 candles
 
 candle_store = {s: [] for s in SYMBOLS}
 subscribers: list[WebSocket] = []
 
 async def fetch_historical_candles(client: PocketOptionAsync, symbol: str):
-    """Uses the exact pagination sequence from 1000candles.py"""
-    print(f"[{symbol}] fetching {N_CLOSED} historical candles via get_candles_advanced...")
+    """Uses the pandas resampling logic from getdatatest.txt"""
+    print(f"[{symbol}] fetching {N_CLOSED} historical candles via tick resampling...")
     try:
-        # 1. Subscribe to the asset to trigger the history endpoint
-        await client.subscribe_symbol(symbol)
-        await asyncio.sleep(3) # Wait for the broker to register the sub
+        # 1. Fetch raw ticks (count=65 is what the script used)
+        # We request extra to ensure we have enough to build 98 one-minute candles
+        rows = await client.get_candles(symbol, 1, 8000) # 8000 seconds lookback
+        
+        if not rows:
+            print(f"[{symbol}] get_candles returned no ticks.")
+            return
 
-        # 2. Get server time
-        server_time = await client.get_server_time()
-        if isinstance(server_time, datetime):
-            server_time = server_time.timestamp()
-        if server_time > 1e11:
-            server_time /= 1000.0
+        # 2. Prepare DataFrame
+        df = pd.DataFrame(rows)
+        df.columns = [c.strip().lower() for c in df.columns]
+        df['time'] = pd.to_datetime(df['time'])
+        df.set_index('time', inplace=True)
 
-        total_candles = []
-        loops = (N_CLOSED // CANDLE_IT) + 1
+        # 3. Convert to 1-Minute Candles (Exactly as the script does)
+        ohlc = df['price'].resample('1min').agg({
+            'open': 'first',
+            'high': 'max',
+            'low': 'min',
+            'close': 'last',
+            'count': 'count'
+        })
 
-        # 3. Loop backwards in chunks
-        for _ in range(loops):
-            server_time -= CANDLE_IT * PERIOD
-            if server_time < 0:
-                break
-            
-            candles = await client.get_candles_advanced(symbol, PERIOD, CANDLE_IT * PERIOD, int(server_time))
-            print(f"[{symbol}] Got {len(candles) if candles else 0} candles in chunk")
-            
-            if candles:
-                total_candles = candles + total_candles
+        # Drop unreliable candles with too few ticks
+        ohlc = ohlc[ohlc['count'] >= 3]
 
-        # 4. Format and keep the last 100
+        # Drop incomplete first and last minute
+        if not df.index.min().second == 0:
+            ohlc = ohlc[ohlc.index != df.index.min().floor('min')]
+        if not df.index.max().second >= 59:
+            ohlc = ohlc[ohlc.index != df.index.max().floor('min')]
+
+        # 4. Format for Lightweight Charts
+        ohlc = ohlc.tail(N_CLOSED)
+        
         formatted = []
-        for c in total_candles[-N_CLOSED:]:
-            t = c.get("time")
-            if isinstance(t, str):
-                dt = datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                epoch = int(dt.timestamp())
-            else:
-                epoch = int(t)
-                
+        for ts, row in ohlc.iterrows():
             formatted.append({
-                "time": epoch,
-                "open": float(c["open"]),
-                "high": float(c["high"]),
-                "low": float(c["low"]),
-                "close": float(c["close"]),
+                "time": int(ts.timestamp()),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
             })
-            
+
         if formatted:
             candle_store[symbol] = formatted
-            print(f"[{symbol}] Successfully loaded {len(formatted)} historical closed candles.")
+            print(f"[{symbol}] Successfully loaded {len(formatted)} closed candles.")
+            
+            # Broadcast the history immediately
+            msg = json.dumps({"symbol": symbol, "history": candle_store[symbol], "forming": None})
+            for ws in subscribers[:]:
+                try:
+                    await ws.send_text(msg)
+                except Exception:
+                    if ws in subscribers:
+                        subscribers.remove(ws)
         else:
-            print(f"[{symbol}] No historical candles returned.")
+            print(f"[{symbol}] No valid candles generated after resampling.")
 
     except Exception as e:
         print(f"[{symbol}] Historical fetch error: {e!r}")
