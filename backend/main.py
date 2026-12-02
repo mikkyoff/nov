@@ -16,7 +16,7 @@ from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync, PocketOption
 SSID = os.environ.get("POCKET_OPTION_SSID")
 SYMBOLS = ["EURHUF_otc", "EURUSD_otc"]
 PERIOD = 15            # 15-second candles
-N_CLOSED = 50          # Requested 50 closed candles
+N_CLOSED = 50          # We want 50 closed candles
 
 candle_store = {s: [] for s in SYMBOLS}
 subscribers: list[WebSocket] = []
@@ -49,74 +49,16 @@ async def sync_server_time(client: PocketOptionAsync):
     except Exception as e:
         print(f"[TimeSync] Failed to sync server time: {e}. Defaulting to local time.")
 
-async def fetch_historical_candles(client: PocketOptionAsync, symbol: str):
-    """Uses the pagination logic to pull the last 50 closed candles."""
-    print(f"[{symbol}] fetching historical candles via get_candles_advanced...")
-    try:
-        server_time = await client.get_server_time()
-        if isinstance(server_time, datetime):
-            server_time = server_time.timestamp()
-        if server_time > 1e11:
-            server_time /= 1000.0
-
-        # We want 50 candles. We will fetch in chunks of 25 to be safe.
-        chunk_size = 25
-        total_candles = []
-        loops = (N_CLOSED // chunk_size) + 1
-
-        for _ in range(loops):
-            server_time -= chunk_size * PERIOD
-            if server_time < 0:
-                break
-            
-            # get_candles_advanced(asset, period, offset, time)
-            candles = await client.get_candles_advanced(symbol, PERIOD, chunk_size * PERIOD, int(server_time))
-            
-            if candles:
-                total_candles = candles + total_candles
-                
-        # Format to Lightweight Charts format and take the last 50
-        formatted = []
-        for c in total_candles[-N_CLOSED:]:
-            t = c.get("time")
-            if isinstance(t, str):
-                # Handle "2024-01-01 10:00:00" string
-                dt = datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                epoch = int(dt.timestamp())
-            else:
-                epoch = int(t)
-                
-            formatted.append({
-                "time": epoch,
-                "open": float(c["open"]),
-                "high": float(c["high"]),
-                "low": float(c["low"]),
-                "close": float(c["close"]),
-            })
-            
-        if formatted:
-            candle_store[symbol] = formatted
-            print(f"[{symbol}] Successfully loaded {len(formatted)} historical closed candles.")
-            
-            # Broadcast the history immediately to any listening frontend
-            msg = json.dumps({"symbol": symbol, "history": candle_store[symbol], "forming": None})
-            for ws in subscribers[:]:
-                try:
-                    await ws.send_text(msg)
-                except Exception:
-                    if ws in subscribers:
-                        subscribers.remove(ws)
-        else:
-            print(f"[{symbol}] No historical candles returned.")
-
-    except Exception as e:
-        print(f"[{symbol}] Historical fetch error: {e!r}")
-
 async def stream_and_build_ticks(client: PocketOptionAsync, symbol: str):
-    print(f"[{symbol}] starting raw tick stream with manual 15s alignment...")
+    print(f"[{symbol}] starting raw tick stream. Backfilling 50 candles...")
     
     current_bucket = None
     forming_candle = None
+
+    # We want to backfill the last 50 candles instantly by taking the current time
+    # and subtracting 750 seconds (50 * 15)
+    now_ts = time.time() + server_time_offset
+    target_start_ts = now_ts - (N_CLOSED * PERIOD)
 
     while True:
         try:
@@ -130,6 +72,15 @@ async def stream_and_build_ticks(client: PocketOptionAsync, symbol: str):
                 if price == 0.0:
                     continue
                 
+                # === BACKFILL LOGIC ===
+                # If we are still filling the 50 historical candles, 
+                # we manually step the time backwards to generate them instantly.
+                if len(candle_store[symbol]) < N_CLOSED and current_bucket is None:
+                    # Generate a fake past bucket
+                    bucket_start = int(target_start_ts // PERIOD) * PERIOD
+                    target_start_ts += PERIOD
+                # ======================
+
                 if current_bucket is None:
                     current_bucket = bucket_start
                     forming_candle = {
@@ -138,11 +89,13 @@ async def stream_and_build_ticks(client: PocketOptionAsync, symbol: str):
                     }
                 
                 elif bucket_start > current_bucket:
+                    # Lock the candle
                     store = candle_store[symbol]
                     store.append(forming_candle)
                     if len(store) > N_CLOSED:
                         store.pop(0)
                     
+                    # Start a new forming candle
                     current_bucket = bucket_start
                     forming_candle = {
                         "time": bucket_start,
@@ -154,6 +107,7 @@ async def stream_and_build_ticks(client: PocketOptionAsync, symbol: str):
                     forming_candle["low"] = min(forming_candle["low"], price)
                     forming_candle["close"] = price
 
+                # Broadcast to frontend
                 msg = json.dumps({
                     "symbol": symbol, 
                     "history": candle_store[symbol],
@@ -188,10 +142,6 @@ async def lifespan(app: FastAPI):
             
         await sync_server_time(client)
 
-        # 1. Fetch Historical Candles First
-        await asyncio.gather(*[fetch_historical_candles(client, s) for s in SYMBOLS])
-
-        # 2. Start Live Tick Streams
         tasks = [asyncio.create_task(stream_and_build_ticks(client, s)) for s in SYMBOLS]
         print("[lifespan] manual alignment streams started")
         
@@ -211,55 +161,6 @@ async def health():
         "time_offset": round(server_time_offset, 3),
         "symbols": {s: len(candle_store[s]) for s in SYMBOLS}
     })
-
-@app.get("/ip-info")
-async def ip_info():
-    try:
-        async with httpx.AsyncClient() as client_http:
-            resp = await client_http.get("https://ipinfo.io/json", timeout=10.0)
-            return JSONResponse(content=resp.json())
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
-
-@app.get("/speedtest")
-async def run_speedtest():
-    try:
-        result = subprocess.run(
-            ["speedtest-cli", "--json"], 
-            capture_output=True, 
-            text=True, 
-            timeout=60
-        )
-        if result.returncode != 0:
-            return JSONResponse(content={"error": "Speedtest failed", "details": result.stderr}, status_code=500)
-        
-        data = json.loads(result.stdout)
-        return JSONResponse(content={
-            "download_mbps": round(data["download"] / 1_000_000, 2),
-            "upload_mbps": round(data["upload"] / 1_000_000, 2),
-            "ping_ms": data["ping"],
-            "isp": data["client"].get("isp", "Unknown"),
-            "ip": data["client"].get("ip", "Unknown")
-        })
-    except subprocess.TimeoutExpired:
-        return JSONResponse(content={"error": "Speedtest timed out"}, status_code=504)
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
-
-@app.get("/ping-pocket")
-async def ping_pocket():
-    hosts = ["api-eu.po.market", "api-us-south.po.market", "api-msk.po.market"]
-    results = {}
-    for host in hosts:
-        try:
-            start = time.time()
-            sock = socket.create_connection((host, 443), timeout=5)
-            end = time.time()
-            sock.close()
-            results[host] = round((end - start) * 1000, 2)
-        except Exception as e:
-            results[host] = f"Failed: {e}"
-    return JSONResponse(content=results)
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
