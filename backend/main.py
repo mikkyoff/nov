@@ -51,6 +51,11 @@ async def stream_candles(client: PocketOptionAsync, symbol: str):
             symbol, period=PERIOD, hours=48.0, max_rows=N_CLOSED
         ):
             if closed_candles:
+                # --- DEBUG PRINT TO SEE RAW DATA ---
+                if len(candle_store[symbol]) == 0:
+                    print(f"[{symbol}] RAW CLOSED CANDLE FROM LIBRARY: {closed_candles[0]}")
+                # -----------------------------------
+                
                 converted = []
                 for c in closed_candles[-N_CLOSED:]:
                     t = c.get("time")
