@@ -4,4 +4,4 @@ websockets
 pandas
 httpx
 speedtest-cli
-git+https://gitlab.chipatrade.com/chipadevorg/BinaryOptionsTools-v2.git@master#subdirectory=python
+https://gitlab.chipatrade.com/chipadevorg/BinaryOptionsTools-v2/-/releases/v0.2.12/downloads/binaryoptionstoolsv2-0.2.12-cp39-abi3-manylinux_2_28_x86_64.whl
