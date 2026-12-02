@@ -20,6 +20,9 @@ N_CLOSED = 98
 
 candle_store = {s: [] for s in SYMBOLS}
 subscribers: list[WebSocket] = []
+
+# We will store the client globally so the /time-check endpoint can access it
+client_instance = None
 server_time_offset = 0.0
 
 async def sync_server_time(client: PocketOptionAsync):
@@ -51,11 +54,6 @@ async def stream_candles(client: PocketOptionAsync, symbol: str):
             symbol, period=PERIOD, hours=48.0, max_rows=N_CLOSED
         ):
             if closed_candles:
-                # --- DEBUG PRINT TO SEE RAW DATA ---
-                if len(candle_store[symbol]) == 0:
-                    print(f"[{symbol}] RAW CLOSED CANDLE FROM LIBRARY: {closed_candles[0]}")
-                # -----------------------------------
-                
                 converted = []
                 for c in closed_candles[-N_CLOSED:]:
                     t = c.get("time")
@@ -92,10 +90,12 @@ async def stream_candles(client: PocketOptionAsync, symbol: str):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global client_instance
     if not SSID:
         raise RuntimeError("POCKET_OPTION_SSID environment variable is not set")
 
     async with PocketOptionAsync(SSID) as client:
+        client_instance = client
         print("[lifespan] Connected. Waiting for assets...")
         try:
             await client.wait_for_assets()
@@ -113,6 +113,43 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+@app.get("/time-check")
+async def time_check():
+    """Diagnostic endpoint to compare broker time vs local server time."""
+    if client_instance is None:
+        return JSONResponse({"error": "Client not connected yet"}, status_code=503)
+    
+    try:
+        # 1. Get Broker Time
+        broker_time = await client_instance.get_server_time()
+        if isinstance(broker_time, datetime):
+            broker_ts = broker_time.timestamp()
+        elif isinstance(broker_time, (int, float)):
+            broker_ts = float(broker_time)
+        else:
+            broker_ts = float(str(broker_time))
+        
+        if broker_ts > 1e11:
+            broker_ts /= 1000.0
+
+        # 2. Get Local (Railway) Time
+        local_ts = time.time()
+
+        # 3. Calculate Difference
+        diff = broker_ts - local_ts
+
+        return JSONResponse({
+            "broker_epoch": broker_ts,
+            "broker_utc": datetime.fromtimestamp(broker_ts, tz=timezone.utc).isoformat(),
+            "local_epoch": local_ts,
+            "local_utc": datetime.fromtimestamp(local_ts, tz=timezone.utc).isoformat(),
+            "difference_seconds": round(diff, 3),
+            "verdict": "Broker is AHEAD" if diff > 0 else "Broker is BEHIND",
+            "note": "If difference is around 7200s (2 hours), the library's internal UTC correction is not being applied correctly."
+        })
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
 @app.get("/health")
 async def health():
     return JSONResponse({
@@ -127,21 +164,6 @@ async def ip_info():
         async with httpx.AsyncClient() as c:
             r = await c.get("https://ipinfo.io/json", timeout=10.0)
             return JSONResponse(content=r.json())
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
-
-@app.get("/speedtest")
-async def run_speedtest():
-    try:
-        r = subprocess.run(["speedtest-cli", "--json"], capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            return JSONResponse(content={"error": "Speedtest failed", "details": r.stderr}, status_code=500)
-        data = json.loads(r.stdout)
-        return JSONResponse(content={
-            "download_mbps": round(data["download"] / 1_000_000, 2),
-            "upload_mbps": round(data["upload"] / 1_000_000, 2),
-            "ping_ms": data["ping"],
-        })
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
