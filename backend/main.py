@@ -8,154 +8,137 @@ import socket
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-import pandas as pd
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
+from BinaryOptionsToolsV2 import PocketOptionAsync
 
 SSID = os.environ.get("POCKET_OPTION_SSID")
 SYMBOLS = ["EURHUF_otc", "EURUSD_otc"]
-N_CLOSED = 98          # Pull the last 98 candles
+PERIOD = 60            # 1-minute candles
+N_CLOSED = 98
 
 candle_store = {s: [] for s in SYMBOLS}
 subscribers: list[WebSocket] = []
+server_time_offset = 0.0
 
-async def fetch_historical_candles(client: PocketOptionAsync, symbol: str):
-    """Uses the pandas resampling logic from getdatatest.txt"""
-    print(f"[{symbol}] fetching {N_CLOSED} historical candles via tick resampling...")
+async def sync_server_time(client: PocketOptionAsync):
+    global server_time_offset
     try:
-        # 1. Fetch raw ticks (count=65 is what the script used)
-        # We request extra to ensure we have enough to build 98 one-minute candles
-        rows = await client.get_candles(symbol, 1, 8000) # 8000 seconds lookback
-        
-        if not rows:
-            print(f"[{symbol}] get_candles returned no ticks.")
-            return
+        server_time = await client.get_server_time()
+        if isinstance(server_time, (int, float)):
+            server_ts = float(server_time)
+        elif isinstance(server_time, datetime):
+            server_ts = server_time.timestamp()
+        else:
+            server_ts = float(str(server_time))
+        if server_ts > 1e11:
+            server_ts /= 1000.0
+        local_ts = time.time()
+        offset = server_ts - local_ts
+        if abs(offset) > 43200:
+            server_time_offset = 0.0
+        else:
+            server_time_offset = offset
+            print(f"[TimeSync] Offset calculated: {server_time_offset:.3f} seconds")
+    except Exception as e:
+        print(f"[TimeSync] Failed to sync server time: {e}")
 
-        # 2. Prepare DataFrame
-        df = pd.DataFrame(rows)
-        df.columns = [c.strip().lower() for c in df.columns]
-        df['time'] = pd.to_datetime(df['time'])
-        df.set_index('time', inplace=True)
+async def stream_candles(client: PocketOptionAsync, symbol: str):
+    print(f"[{symbol}] starting get_candles_live stream...")
+    try:
+        async for closed_candles, forming_candle in client.get_candles_live(
+            symbol, period=PERIOD, hours=2.0, max_rows=N_CLOSED
+        ):
+            # closed_candles is a list of dicts (already closed)
+            if closed_candles:
+                converted = []
+                for c in closed_candles[-N_CLOSED:]:
+                    t = c.get("time")
+                    if isinstance(t, str):
+                        dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
+                        epoch = int(dt.timestamp())
+                    else:
+                        epoch = int(t)
+                    converted.append({
+                        "time": epoch,
+                        "open": float(c["open"]),
+                        "high": float(c["high"]),
+                        "low": float(c["low"]),
+                        "close": float(c["close"]),
+                    })
+                candle_store[symbol] = converted
 
-        # 3. Convert to 1-Minute Candles (Exactly as the script does)
-        ohlc = df['price'].resample('1min').agg({
-            'open': 'first',
-            'high': 'max',
-            'low': 'min',
-            'close': 'last',
-            'count': 'count'
-        })
-
-        # Drop unreliable candles with too few ticks
-        ohlc = ohlc[ohlc['count'] >= 3]
-
-        # Drop incomplete first and last minute
-        if not df.index.min().second == 0:
-            ohlc = ohlc[ohlc.index != df.index.min().floor('min')]
-        if not df.index.max().second >= 59:
-            ohlc = ohlc[ohlc.index != df.index.max().floor('min')]
-
-        # 4. Format for Lightweight Charts
-        ohlc = ohlc.tail(N_CLOSED)
-        
-        formatted = []
-        for ts, row in ohlc.iterrows():
-            formatted.append({
-                "time": int(ts.timestamp()),
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
+            # Broadcast both history and forming candle
+            msg = json.dumps({
+                "symbol": symbol,
+                "history": candle_store[symbol],
+                "forming": forming_candle,
             })
-
-        if formatted:
-            candle_store[symbol] = formatted
-            print(f"[{symbol}] Successfully loaded {len(formatted)} closed candles.")
-            
-            # Broadcast the history immediately
-            msg = json.dumps({"symbol": symbol, "history": candle_store[symbol], "forming": None})
             for ws in subscribers[:]:
                 try:
                     await ws.send_text(msg)
                 except Exception:
                     if ws in subscribers:
                         subscribers.remove(ws)
-        else:
-            print(f"[{symbol}] No valid candles generated after resampling.")
+
+            await asyncio.sleep(0.1)
 
     except Exception as e:
-        print(f"[{symbol}] Historical fetch error: {e!r}")
+        print(f"[{symbol}] stream error: {e!r}")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not SSID:
         raise RuntimeError("POCKET_OPTION_SSID environment variable is not set")
-    
+
     async with PocketOptionAsync(SSID) as client:
-        print("[lifespan] Connected. Waiting for assets to load...")
-        
+        print("[lifespan] Connected. Waiting for assets...")
         try:
             await client.wait_for_assets()
         except Exception as e:
             print(f"[lifespan] wait_for_assets warning: {e}")
-            
-        # Fetch the historical candles
-        await asyncio.gather(*[fetch_historical_candles(client, s) for s in SYMBOLS])
-        
-        print("[lifespan] Startup complete. No live streams running.")
-        
+
+        await sync_server_time(client)
+
+        tasks = [asyncio.create_task(stream_candles(client, s)) for s in SYMBOLS]
+        print("[lifespan] streams started")
         yield
-        
+        for t in tasks:
+            t.cancel()
         print("[lifespan] shutdown")
 
 app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    detail = {}
-    for s in SYMBOLS:
-        c = candle_store[s]
-        detail[s] = {
-            "count": len(c),
-            "first_epoch": c[0]["time"] if c else None,
-            "last_epoch": c[-1]["time"] if c else None,
-            "last_close": c[-1]["close"] if c else None,
-        }
-    return JSONResponse({"status": "ok", "symbols": detail})
+    return JSONResponse({
+        "status": "ok",
+        "time_offset": round(server_time_offset, 3),
+        "symbols": {s: len(candle_store[s]) for s in SYMBOLS},
+    })
 
 @app.get("/ip-info")
 async def ip_info():
     try:
-        async with httpx.AsyncClient() as client_http:
-            resp = await client_http.get("https://ipinfo.io/json", timeout=10.0)
-            return JSONResponse(content=resp.json())
+        async with httpx.AsyncClient() as c:
+            r = await c.get("https://ipinfo.io/json", timeout=10.0)
+            return JSONResponse(content=r.json())
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
 @app.get("/speedtest")
 async def run_speedtest():
     try:
-        result = subprocess.run(
-            ["speedtest-cli", "--json"], 
-            capture_output=True, 
-            text=True, 
-            timeout=60
-        )
-        if result.returncode != 0:
-            return JSONResponse(content={"error": "Speedtest failed", "details": result.stderr}, status_code=500)
-        
-        data = json.loads(result.stdout)
+        r = subprocess.run(["speedtest-cli", "--json"], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return JSONResponse(content={"error": "Speedtest failed", "details": r.stderr}, status_code=500)
+        data = json.loads(r.stdout)
         return JSONResponse(content={
             "download_mbps": round(data["download"] / 1_000_000, 2),
             "upload_mbps": round(data["upload"] / 1_000_000, 2),
             "ping_ms": data["ping"],
-            "isp": data["client"].get("isp", "Unknown"),
-            "ip": data["client"].get("ip", "Unknown")
         })
-    except subprocess.TimeoutExpired:
-        return JSONResponse(content={"error": "Speedtest timed out"}, status_code=504)
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
@@ -166,9 +149,9 @@ async def ping_pocket():
     for host in hosts:
         try:
             start = time.time()
-            sock = socket.create_connection((host, 443), timeout=5)
+            s = socket.create_connection((host, 443), timeout=5)
             end = time.time()
-            sock.close()
+            s.close()
             results[host] = round((end - start) * 1000, 2)
         except Exception as e:
             results[host] = f"Failed: {e}"
@@ -179,12 +162,11 @@ async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     subscribers.append(ws)
     try:
-        # Send whatever we have in memory immediately
         for symbol in SYMBOLS:
             await ws.send_text(json.dumps({
-                "symbol": symbol, 
+                "symbol": symbol,
                 "history": candle_store[symbol],
-                "forming": None
+                "forming": None,
             }))
         while True:
             await ws.receive_text()
