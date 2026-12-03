@@ -2,40 +2,56 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>PocketOption Live Candles + EMA</title>
+  <title>PocketOption Live Candles + Indicators</title>
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     body { margin: 0; background: #131722; font-family: sans-serif; color: #d1d4dc; }
-    .header { padding: 10px; text-align: center; background: #1e222d; border-bottom: 1px solid #2a2e39; }
+    .header { padding: 8px 12px; text-align: center; background: #1e222d; border-bottom: 1px solid #2a2e39; font-size: 13px; }
     .container { display: flex; height: calc(100vh - 40px); }
-    .chart-panel { flex: 1; display: flex; flex-direction: column; position: relative; }
-    .chart-title { padding: 8px 12px; font-size: 14px; border-bottom: 1px solid #2a2e39; }
-    .chart { flex: 1; }
+    .chart-panel { flex: 1; display: flex; flex-direction: column; position: relative; border-right: 1px solid #2a2e39; }
+    .chart-panel:last-child { border-right: none; }
+    .chart-title { padding: 6px 12px; font-size: 12px; border-bottom: 1px solid #2a2e39; background: #161a25; }
+    .main-chart { flex: 3; }
+    .rsi-chart { flex: 1; border-top: 1px solid #2a2e39; }
   </style>
 </head>
 <body>
 <div class="header" id="status">Connecting to server...</div>
 <div class="container">
   <div class="chart-panel">
-    <div class="chart-title">AUDUSD_otc · 15s · EMA 6</div>
-    <div class="chart" id="chart1"></div>
+    <div class="chart-title">AUDUSD_otc · 15s · EMA 6/18 · BB 20,2 · RSI 14</div>
+    <div class="main-chart" id="main1"></div>
+    <div class="rsi-chart" id="rsi1"></div>
   </div>
   <div class="chart-panel">
-    <div class="chart-title">EURCHF_otc · 15s · EMA 6</div>
-    <div class="chart" id="chart2"></div>
+    <div class="chart-title">EURCHF_otc · 15s · EMA 6/18 · BB 20,2 · RSI 14</div>
+    <div class="main-chart" id="main2"></div>
+    <div class="rsi-chart" id="rsi2"></div>
   </div>
 </div>
 <script>
   const charts = {};
   const candleSeries = {};
-  const emaSeries = {};
-  const emaDataStore = {}; // Stores the calculated EMA data
+  const ema6Series = {};
+  const ema18Series = {};
+  const bbUpperSeries = {};
+  const bbMiddleSeries = {};
+  const bbLowerSeries = {};
+  const rsiSeries = {};
+  
+  // Store computed indicator data so we can update only the forming candle live
+  const indicatorStore = {};
 
-  function createChart(containerId) {
+  // Common chart options
+  const commonLayout = { background: { color: '#131722' }, textColor: '#d1d4dc' };
+  const commonGrid = { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } };
+
+  function createMainChart(containerId) {
     const chart = LightweightCharts.createChart(document.getElementById(containerId), {
-      layout: { background: { color: '#131722' }, textColor: '#d1d4dc' },
-      grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
+      layout: commonLayout,
+      grid: commonGrid,
       timeScale: { timeVisible: true, secondsVisible: true },
+      rightPriceScale: { scaleMargins: { top: 0.1, bottom: 0.1 } },
     });
     
     const candles = chart.addCandlestickSeries({
@@ -43,28 +59,58 @@
       borderVisible: false, wickUpColor: '#26a69a', wickDownColor: '#ef5350',
     });
 
-    const ema = chart.addLineSeries({
-      color: '#FFD700', // Gold color for visibility
-      lineWidth: 2,
-      crosshairMarkerVisible: false,
-    });
+    const ema6 = chart.addLineSeries({ color: '#FFD700', lineWidth: 1, crosshairMarkerVisible: false, priceLineVisible: false });
+    const ema18 = chart.addLineSeries({ color: '#FF69B4', lineWidth: 1, crosshairMarkerVisible: false, priceLineVisible: false });
+    
+    const bbUpper = chart.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2, crosshairMarkerVisible: false, priceLineVisible: false });
+    const bbMiddle = chart.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2, crosshairMarkerVisible: false, priceLineVisible: false });
+    const bbLower = chart.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2, crosshairMarkerVisible: false, priceLineVisible: false });
 
-    return { chart, candles, ema };
+    return { chart, candles, ema6, ema18, bbUpper, bbMiddle, bbLower };
   }
 
-  const c1 = createChart('chart1');
-  const c2 = createChart('chart2');
-  
-  candleSeries['AUDUSD_otc'] = c1.candles;
-  emaSeries['AUDUSD_otc'] = c1.ema;
-  emaDataStore['AUDUSD_otc'] = [];
+  function createRsiChart(containerId) {
+    const chart = LightweightCharts.createChart(document.getElementById(containerId), {
+      layout: commonLayout,
+      grid: commonGrid,
+      timeScale: { timeVisible: false, secondsVisible: false }, 
+      rightPriceScale: { scaleMargins: { top: 0.1, bottom: 0.1 } },
+    });
 
-  candleSeries['EURCHF_otc'] = c2.candles;
-  emaSeries['EURCHF_otc'] = c2.ema;
-  emaDataStore['EURCHF_otc'] = [];
+    const rsi = chart.addLineSeries({ color: '#9B59B6', lineWidth: 2, crosshairMarkerVisible: false, priceLineVisible: false });
+    
+    // Add 70 and 30 overbought/oversold lines
+    rsi.createPriceLine({ price: 70, color: '#ef5350', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'OB' });
+    rsi.createPriceLine({ price: 30, color: '#26a69a', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'OS' });
 
-  c1.chart.timeScale().fitContent();
-  c2.chart.timeScale().fitContent();
+    return { chart, rsi };
+  }
+
+  function initSymbol(symbol, mainContainer, rsiContainer) {
+    const main = createMainChart(mainContainer);
+    const rsiChart = createRsiChart(rsiContainer);
+    
+    candleSeries[symbol] = main.candles;
+    ema6Series[symbol] = main.ema6;
+    ema18Series[symbol] = main.ema18;
+    bbUpperSeries[symbol] = main.bbUpper;
+    bbMiddleSeries[symbol] = main.bbMiddle;
+    bbLowerSeries[symbol] = main.bbLower;
+    
+    rsiSeries[symbol] = rsiChart.rsi;
+    
+    indicatorStore[symbol] = {
+      ema6: [], ema18: [], 
+      bbUpper: [], bbMiddle: [], bbLower: [], 
+      rsi: [],
+      // Store previous values for live recalculation
+      prevEma6: 0, prevEma18: 0, prevRsiAvgGain: 0, prevRsiAvgLoss: 0,
+      bbWindow: []
+    };
+  }
+
+  initSymbol('AUDUSD_otc', 'main1', 'rsi1');
+  initSymbol('EURCHF_otc', 'main2', 'rsi2');
 
   // Helper: Force data into valid Lightweight Charts format
   function formatCandle(c) {
@@ -91,25 +137,95 @@
     };
   }
 
-  // EMA Calculation Logic
-  function calculateEMA(data, period) {
-    if (data.length === 0) return [];
-    const k = 2 / (period + 1);
-    let emaArray = [];
-    let prevEma = data[0].close; // Start with the first close
+  // --- INDICATOR MATH ---
+  function calculateInitialIndicators(data, store) {
+    // 1. EMAs
+    let ema6Arr = [], ema18Arr = [];
+    let k6 = 2 / (6 + 1), k18 = 2 / (18 + 1);
+    let prev6 = data[0].close, prev18 = data[0].close;
+
+    // 2. Bollinger Bands (20, 2)
+    let bbUpperArr = [], bbMiddleArr = [], bbLowerArr = [];
+    
+    // 3. RSI (14)
+    let rsiArr = [];
+    let gains = [], losses = [];
+    let avgGain = 0, avgLoss = 0;
 
     for (let i = 0; i < data.length; i++) {
+      const c = data[i];
+
+      // EMAs
       if (i === 0) {
-        emaArray.push({ time: data[i].time, value: prevEma });
+        ema6Arr.push({ time: c.time, value: c.close });
+        ema18Arr.push({ time: c.time, value: c.close });
       } else {
-        const currentEma = (data[i].close - prevEma) * k + prevEma;
-        emaArray.push({ time: data[i].time, value: currentEma });
-        prevEma = currentEma;
+        prev6 = (c.close - prev6) * k6 + prev6;
+        prev18 = (c.close - prev18) * k18 + prev18;
+        ema6Arr.push({ time: c.time, value: prev6 });
+        ema18Arr.push({ time: c.time, value: prev18 });
+      }
+
+      // Bollinger Bands
+      store.bbWindow.push(c.close);
+      if (store.bbWindow.length > 20) store.bbWindow.shift();
+      
+      if (store.bbWindow.length === 20) {
+        const sum = store.bbWindow.reduce((a, b) => a + b, 0);
+        const sma = sum / 20;
+        const variance = store.bbWindow.reduce((a, b) => a + Math.pow(b - sma, 2), 0) / 20;
+        const stdDev = Math.sqrt(variance);
+        
+        bbUpperArr.push({ time: c.time, value: sma + (2 * stdDev) });
+        bbMiddleArr.push({ time: c.time, value: sma });
+        bbLowerArr.push({ time: c.time, value: sma - (2 * stdDev) });
+      }
+
+      // RSI
+      if (i > 0) {
+        const change = c.close - data[i-1].close;
+        const gain = change > 0 ? change : 0;
+        const loss = change < 0 ? -change : 0;
+        
+        gains.push(gain);
+        losses.push(loss);
+        
+        if (i < 14) {
+          // Warm-up period
+          avgGain += gain;
+          avgLoss += loss;
+          if (i === 13) {
+            avgGain /= 14;
+            avgLoss /= 14;
+            const rs = avgGain / (avgLoss || 1);
+            rsiArr.push({ time: c.time, value: 100 - (100 / (1 + rs)) });
+          }
+        } else {
+          // Wilder's smoothing
+          avgGain = ((avgGain * 13) + gain) / 14;
+          avgLoss = ((avgLoss * 13) + loss) / 14;
+          const rs = avgGain / (avgLoss || 1);
+          rsiArr.push({ time: c.time, value: 100 - (100 / (1 + rs)) });
+        }
       }
     }
-    return emaArray;
+
+    // Save to store
+    store.ema6 = ema6Arr;
+    store.ema18 = ema18Arr;
+    store.bbUpper = bbUpperArr;
+    store.bbMiddle = bbMiddleArr;
+    store.bbLower = bbLowerArr;
+    store.rsi = rsiArr;
+    
+    // Save final states for live calculation
+    store.prevEma6 = prev6;
+    store.prevEma18 = prev18;
+    store.prevRsiAvgGain = avgGain;
+    store.prevRsiAvgLoss = avgLoss;
   }
 
+  // --- WEBSOCKET ---
   const ws = new WebSocket(`wss://${location.host}/ws`);
 
   ws.onopen = () => { document.getElementById('status').innerText = "Connected. Streaming..."; };
@@ -120,54 +236,113 @@
     const sym = msg.symbol;
     if (!candleSeries[sym]) return;
 
-    // 1. Process History & Calculate EMA
+    // 1. Process History
     if (msg.history && msg.history.length > 0) {
       const formattedHistory = msg.history.map(formatCandle).filter(c => c && !isNaN(c.close));
       
       // Draw Candles
       candleSeries[sym].setData(formattedHistory);
       
-      // Calculate and Draw EMA
-      const emaData = calculateEMA(formattedHistory, 6);
-      emaSeries[sym].setData(emaData);
+      // Calculate and Draw Indicators
+      const store = indicatorStore[sym];
+      calculateInitialIndicators(formattedHistory, store);
       
-      // Store for live updates
-      emaDataStore[sym] = emaData;
+      ema6Series[sym].setData(store.ema6);
+      ema18Series[sym].setData(store.ema18);
+      bbUpperSeries[sym].setData(store.bbUpper);
+      bbMiddleSeries[sym].setData(store.bbMiddle);
+      bbLowerSeries[sym].setData(store.bbLower);
+      rsiSeries[sym].setData(store.rsi);
     }
 
-    // 2. Process Forming Candle
+    // 2. Process Forming Candle (Live Tick)
     if (msg.forming) {
       const formattedForming = formatCandle(msg.forming);
-      if (formattedForming && !isNaN(formattedForming.close)) {
-        // Update Candle
-        candleSeries[sym].update(formattedForming);
+      if (!formattedForming || isNaN(formattedForming.close)) return;
 
-        // Update EMA live
-        const currentEmaData = emaDataStore[sym];
-        if (currentEmaData.length > 0) {
-          const lastEma = currentEmaData[currentEmaData.length - 1];
-          const k = 2 / (6 + 1); // Period is 6
-          
-          // If the forming candle has the same timestamp as the last EMA point, recalculate it
-          if (formattedForming.time === lastEma.time) {
-            // For the forming candle, the EMA is based on the previous closed candle's EMA
-            const prevEma = currentEmaData.length > 1 ? currentEmaData[currentEmaData.length - 2].value : formattedForming.open;
-            const newEmaValue = (formattedForming.close - prevEma) * k + prevEma;
-            emaSeries[sym].update({ time: formattedForming.time, value: newEmaValue });
-            currentEmaData[currentEmaData.length - 1].value = newEmaValue; // Update store
-          } 
-          // If it's a new candle, append the new EMA point
-          else if (formattedForming.time > lastEma.time) {
-            const newEmaValue = (formattedForming.close - lastEma.value) * k + lastEma.value;
-            emaSeries[sym].update({ time: formattedForming.time, value: newEmaValue });
-            currentEmaData.push({ time: formattedForming.time, value: newEmaValue });
-          }
-        } else {
-             // First candle ever
-             emaSeries[sym].update({ time: formattedForming.time, value: formattedForming.close });
-             emaDataStore[sym].push({ time: formattedForming.time, value: formattedForming.close });
-        }
+      candleSeries[sym].update(formattedForming);
+
+      const store = indicatorStore[sym];
+      const isNewCandle = store.ema6.length === 0 || formattedForming.time > store.ema6[store.ema6.length - 1].time;
+      const isSameCandle = store.ema6.length > 0 && formattedForming.time === store.ema6[store.ema6.length - 1].time;
+
+      // Update EMAs
+      if (isNewCandle) {
+        const new6 = (formattedForming.close - store.prevEma6) * (2 / 7) + store.prevEma6;
+        const new18 = (formattedForming.close - store.prevEma18) * (2 / 19) + store.prevEma18;
+        store.ema6.push({ time: formattedForming.time, value: new6 });
+        store.ema18.push({ time: formattedForming.time, value: new18 });
+        store.prevEma6 = new6; store.prevEma18 = new18;
+      } else if (isSameCandle) {
+        // Recalculate based on the prev (second to last) value
+        const prev6 = store.ema6.length > 1 ? store.ema6[store.ema6.length - 2].value : formattedForming.close;
+        const prev18 = store.ema18.length > 1 ? store.ema18[store.ema18.length - 2].value : formattedForming.close;
+        const new6 = (formattedForming.close - prev6) * (2 / 7) + prev6;
+        const new18 = (formattedForming.close - prev18) * (2 / 19) + prev18;
+        store.ema6[store.ema6.length - 1].value = new6;
+        store.ema18[store.ema18.length - 1].value = new18;
       }
+      ema6Series[sym].update(store.ema6[store.ema6.length - 1]);
+      ema18Series[sym].update(store.ema18[store.ema18.length - 1]);
+
+      // Update Bollinger Bands
+      if (isNewCandle) {
+        store.bbWindow.push(formattedForming.close);
+        if (store.bbWindow.length > 20) store.bbWindow.shift();
+        if (store.bbWindow.length === 20) {
+          const sum = store.bbWindow.reduce((a, b) => a + b, 0);
+          const sma = sum / 20;
+          const variance = store.bbWindow.reduce((a, b) => a + Math.pow(b - sma, 2), 0) / 20;
+          const stdDev = Math.sqrt(variance);
+          store.bbUpper.push({ time: formattedForming.time, value: sma + (2 * stdDev) });
+          store.bbMiddle.push({ time: formattedForming.time, value: sma });
+          store.bbLower.push({ time: formattedForming.time, value: sma - (2 * stdDev) });
+        }
+      } else if (isSameCandle && store.bbWindow.length >= 20) {
+        // Recalculate last value
+        const tempWindow = [...store.bbWindow];
+        tempWindow[tempWindow.length - 1] = formattedForming.close;
+        const sum = tempWindow.reduce((a, b) => a + b, 0);
+        const sma = sum / 20;
+        const variance = tempWindow.reduce((a, b) => a + Math.pow(b - sma, 2), 0) / 20;
+        const stdDev = Math.sqrt(variance);
+        store.bbUpper[store.bbUpper.length - 1].value = sma + (2 * stdDev);
+        store.bbMiddle[store.bbMiddle.length - 1].value = sma;
+        store.bbLower[store.bbLower.length - 1].value = sma - (2 * stdDev);
+      }
+      
+      // Update chart
+      if (store.bbUpper.length > 0) bbUpperSeries[sym].update(store.bbUpper[store.bbUpper.length - 1]);
+      if (store.bbMiddle.length > 0) bbMiddleSeries[sym].update(store.bbMiddle[store.bbMiddle.length - 1]);
+      if (store.bbLower.length > 0) bbLowerSeries[sym].update(store.bbLower[store.bbLower.length - 1]);
+
+      // Update RSI
+      // Note: For a true real-time RSI, we need the previous candle's close.
+      // We approximate the current candle's contribution.
+      if (isNewCandle && store.rsi.length > 0) {
+        const prevClose = store.ema6.length > 1 ? msg.history[msg.history.length-1].close : formattedForming.open;
+        const change = formattedForming.close - prevClose;
+        const gain = change > 0 ? change : 0;
+        const loss = change < 0 ? -change : 0;
+        
+        store.prevRsiAvgGain = ((store.prevRsiAvgGain * 13) + gain) / 14;
+        store.prevRsiAvgLoss = ((store.prevRsiAvgLoss * 13) + loss) / 14;
+        const rs = store.prevRsiAvgGain / (store.prevRsiAvgLoss || 1);
+        store.rsi.push({ time: formattedForming.time, value: 100 - (100 / (1 + rs)) });
+      } else if (isSameCandle && store.rsi.length > 0) {
+         // For simplicity during live tick, we update the current RSI based on the previous average
+         const prevClose = store.ema6.length > 1 ? store.ema6[store.ema6.length - 2].value : formattedForming.open; // Proxy
+         const change = formattedForming.close - prevClose;
+         const gain = change > 0 ? change : 0;
+         const loss = change < 0 ? -change : 0;
+         
+         const tempAvgGain = ((store.prevRsiAvgGain * 13) + gain) / 14;
+         const tempAvgLoss = ((store.prevRsiAvgLoss * 13) + loss) / 14;
+         const rs = tempAvgGain / (tempAvgLoss || 1);
+         store.rsi[store.rsi.length - 1].value = 100 - (100 / (1 + rs));
+      }
+      
+      if (store.rsi.length > 0) rsiSeries[sym].update(store.rsi[store.rsi.length - 1]);
     }
   };
 </script>
