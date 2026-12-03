@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>PocketOption Live Candles</title>
+  <title>PocketOption Live Candles + EMA</title>
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     body { margin: 0; background: #131722; font-family: sans-serif; color: #d1d4dc; }
@@ -11,23 +11,25 @@
     .chart-panel { flex: 1; display: flex; flex-direction: column; position: relative; }
     .chart-title { padding: 8px 12px; font-size: 14px; border-bottom: 1px solid #2a2e39; }
     .chart { flex: 1; }
-    .status-bar { font-size: 12px; color: #787b86; padding: 4px 12px; }
   </style>
 </head>
 <body>
 <div class="header" id="status">Connecting to server...</div>
 <div class="container">
   <div class="chart-panel">
-    <div class="chart-title">AUDUSD_otc · 5m</div>
+    <div class="chart-title">AUDUSD_otc · 15s · EMA 6</div>
     <div class="chart" id="chart1"></div>
   </div>
   <div class="chart-panel">
-    <div class="chart-title">EURCHF_otc · 5m</div>
+    <div class="chart-title">EURCHF_otc · 15s · EMA 6</div>
     <div class="chart" id="chart2"></div>
   </div>
 </div>
 <script>
-  const series = {};
+  const charts = {};
+  const candleSeries = {};
+  const emaSeries = {};
+  const emaDataStore = {}; // Stores the calculated EMA data
 
   function createChart(containerId) {
     const chart = LightweightCharts.createChart(document.getElementById(containerId), {
@@ -35,36 +37,48 @@
       grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
       timeScale: { timeVisible: true, secondsVisible: true },
     });
-    const s = chart.addCandlestickSeries({
+    
+    const candles = chart.addCandlestickSeries({
       upColor: '#26a69a', downColor: '#ef5350',
       borderVisible: false, wickUpColor: '#26a69a', wickDownColor: '#ef5350',
     });
-    return { chart, series: s };
+
+    const ema = chart.addLineSeries({
+      color: '#FFD700', // Gold color for visibility
+      lineWidth: 2,
+      crosshairMarkerVisible: false,
+    });
+
+    return { chart, candles, ema };
   }
 
   const c1 = createChart('chart1');
   const c2 = createChart('chart2');
-  series['AUDUSD_otc'] = c1.series;
-  series['EURCHF_otc'] = c2.series;
+  
+  candleSeries['AUDUSD_otc'] = c1.candles;
+  emaSeries['AUDUSD_otc'] = c1.ema;
+  emaDataStore['AUDUSD_otc'] = [];
+
+  candleSeries['EURCHF_otc'] = c2.candles;
+  emaSeries['EURCHF_otc'] = c2.ema;
+  emaDataStore['EURCHF_otc'] = [];
+
   c1.chart.timeScale().fitContent();
   c2.chart.timeScale().fitContent();
 
   // Helper: Force data into valid Lightweight Charts format
   function formatCandle(c) {
     if (!c) return null;
-    // Handle case-insensitivity or missing keys
     const rawTime = c.time ?? c.Time ?? c.timestamp ?? c.Timestamp;
     const open = c.open ?? c.Open ?? c.o;
     const high = c.high ?? c.High ?? c.h;
     const low = c.low ?? c.Low ?? c.l;
-    const close = c.close ?? c.Close ?? c.c ?? c.price; // 'price' fallback for ticks
+    const close = c.close ?? c.Close ?? c.c ?? c.price;
 
     let epoch = rawTime;
     if (typeof rawTime === 'string') {
-      // If it's a string like "2026-12-02 21:00:00"
       epoch = Math.floor(new Date(rawTime.replace(' ', 'T') + 'Z').getTime() / 1000);
     } else if (rawTime > 1e11) {
-      // If it's in milliseconds
       epoch = Math.floor(rawTime / 1000);
     }
 
@@ -77,6 +91,25 @@
     };
   }
 
+  // EMA Calculation Logic
+  function calculateEMA(data, period) {
+    if (data.length === 0) return [];
+    const k = 2 / (period + 1);
+    let emaArray = [];
+    let prevEma = data[0].close; // Start with the first close
+
+    for (let i = 0; i < data.length; i++) {
+      if (i === 0) {
+        emaArray.push({ time: data[i].time, value: prevEma });
+      } else {
+        const currentEma = (data[i].close - prevEma) * k + prevEma;
+        emaArray.push({ time: data[i].time, value: currentEma });
+        prevEma = currentEma;
+      }
+    }
+    return emaArray;
+  }
+
   const ws = new WebSocket(`wss://${location.host}/ws`);
 
   ws.onopen = () => { document.getElementById('status').innerText = "Connected. Streaming..."; };
@@ -85,20 +118,55 @@
   ws.onmessage = (event) => {
     const msg = JSON.parse(event.data);
     const sym = msg.symbol;
-    if (!series[sym]) return;
+    if (!candleSeries[sym]) return;
 
-    // Process history
+    // 1. Process History & Calculate EMA
     if (msg.history && msg.history.length > 0) {
       const formattedHistory = msg.history.map(formatCandle).filter(c => c && !isNaN(c.close));
-      series[sym].setData(formattedHistory);
-      // console.log(`[${sym}] History loaded:`, formattedHistory.length, "candles");
+      
+      // Draw Candles
+      candleSeries[sym].setData(formattedHistory);
+      
+      // Calculate and Draw EMA
+      const emaData = calculateEMA(formattedHistory, 6);
+      emaSeries[sym].setData(emaData);
+      
+      // Store for live updates
+      emaDataStore[sym] = emaData;
     }
 
-    // Process forming candle
+    // 2. Process Forming Candle
     if (msg.forming) {
       const formattedForming = formatCandle(msg.forming);
       if (formattedForming && !isNaN(formattedForming.close)) {
-        series[sym].update(formattedForming);
+        // Update Candle
+        candleSeries[sym].update(formattedForming);
+
+        // Update EMA live
+        const currentEmaData = emaDataStore[sym];
+        if (currentEmaData.length > 0) {
+          const lastEma = currentEmaData[currentEmaData.length - 1];
+          const k = 2 / (6 + 1); // Period is 6
+          
+          // If the forming candle has the same timestamp as the last EMA point, recalculate it
+          if (formattedForming.time === lastEma.time) {
+            // For the forming candle, the EMA is based on the previous closed candle's EMA
+            const prevEma = currentEmaData.length > 1 ? currentEmaData[currentEmaData.length - 2].value : formattedForming.open;
+            const newEmaValue = (formattedForming.close - prevEma) * k + prevEma;
+            emaSeries[sym].update({ time: formattedForming.time, value: newEmaValue });
+            currentEmaData[currentEmaData.length - 1].value = newEmaValue; // Update store
+          } 
+          // If it's a new candle, append the new EMA point
+          else if (formattedForming.time > lastEma.time) {
+            const newEmaValue = (formattedForming.close - lastEma.value) * k + lastEma.value;
+            emaSeries[sym].update({ time: formattedForming.time, value: newEmaValue });
+            currentEmaData.push({ time: formattedForming.time, value: newEmaValue });
+          }
+        } else {
+             // First candle ever
+             emaSeries[sym].update({ time: formattedForming.time, value: formattedForming.close });
+             emaDataStore[sym].push({ time: formattedForming.time, value: formattedForming.close });
+        }
       }
     }
   };
