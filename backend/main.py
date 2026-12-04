@@ -6,7 +6,7 @@ import httpx
 import time
 import socket
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -26,8 +26,11 @@ async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
     
     while True:
         try:
-            # FIX: await the subscription first
-            subscription = await client.subscribe_ticks(symbol, interval=PERIOD, aligned=True)
+            # Use the deprecated but working method with a proper timedelta
+            subscription = await client.subscribe_symbol_time_aligned(
+                symbol, 
+                timedelta(seconds=PERIOD)
+            )
             
             async for candle in subscription:
                 formatted_candle = {
@@ -108,9 +111,15 @@ async def ip_info():
 @app.get("/speedtest")
 async def run_speedtest():
     try:
-        result = subprocess.run(["speedtest-cli", "--json"], capture_output=True, text=True, timeout=60)
+        result = subprocess.run(
+            ["speedtest-cli", "--json"], 
+            capture_output=True, 
+            text=True, 
+            timeout=60
+        )
         if result.returncode != 0:
             return JSONResponse(content={"error": "Speedtest failed", "details": result.stderr}, status_code=500)
+        
         data = json.loads(result.stdout)
         return JSONResponse(content={
             "download_mbps": round(data["download"] / 1_000_000, 2),
@@ -119,6 +128,8 @@ async def run_speedtest():
             "isp": data["client"].get("isp", "Unknown"),
             "ip": data["client"].get("ip", "Unknown")
         })
+    except subprocess.TimeoutExpired:
+        return JSONResponse(content={"error": "Speedtest timed out"}, status_code=504)
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
