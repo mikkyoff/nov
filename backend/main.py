@@ -15,7 +15,7 @@ from BinaryOptionsToolsV2 import PocketOptionAsync
 
 SSID = os.environ.get("POCKET_OPTION_SSID")
 SYMBOLS = ["AUDUSD_otc", "EURCHF_otc"]
-PERIOD = 30
+PERIOD = 15
 N_CLOSED = 100
 
 candle_store = {s: [] for s in SYMBOLS}
