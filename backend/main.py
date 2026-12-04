@@ -15,7 +15,7 @@ from BinaryOptionsToolsV2 import PocketOptionAsync
 
 SSID = os.environ.get("POCKET_OPTION_SSID")
 SYMBOLS = ["AUDUSD_otc", "EURCHF_otc"]
-PERIOD = 15            # 15-second candles
+PERIOD = 15
 N_CLOSED = 100
 
 candle_store = {s: [] for s in SYMBOLS}
@@ -24,51 +24,46 @@ subscribers: list[WebSocket] = []
 async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
     print(f"[{symbol}] starting broker-aligned 15s stream...")
     
-    try:
-        # Using the developer's recommended method for exact alignment
-        # This yields dictionary objects with 'timestamp', 'open', 'high', 'low', 'close', 'is_closed'
-        async for candle in client.subscribe_ticks(symbol, interval=PERIOD, aligned=True):
+    while True:
+        try:
+            # FIX: await the subscription first
+            subscription = await client.subscribe_ticks(symbol, interval=PERIOD, aligned=True)
             
-            # The library provides the exact epoch timestamp and OHLC data
-            formatted_candle = {
-                "time": int(candle["timestamp"]),
-                "open": float(candle["open"]),
-                "high": float(candle["high"]),
-                "low": float(candle["low"]),
-                "close": float(candle["close"]),
-            }
+            async for candle in subscription:
+                formatted_candle = {
+                    "time": int(candle["timestamp"]),
+                    "open": float(candle["open"]),
+                    "high": float(candle["high"]),
+                    "low": float(candle["low"]),
+                    "close": float(candle["close"]),
+                }
 
-            store = candle_store[symbol]
-            
-            # If the candle is closed, we lock it into our history
-            if candle.get("is_closed", False):
-                if store and store[-1]["time"] == formatted_candle["time"]:
-                    store[-1] = formatted_candle
-                else:
-                    store.append(formatted_candle)
-                    if len(store) > N_CLOSED:
-                        store.pop(0)
-            
-            # Broadcast to frontend (send history and the forming candle)
-            msg = json.dumps({
-                "symbol": symbol, 
-                "history": store,
-                "forming": formatted_candle if not candle.get("is_closed") else None
-            })
-            
-            for ws in subscribers[:]:
-                try:
-                    await ws.send_text(msg)
-                except Exception:
-                    if ws in subscribers:
-                        subscribers.remove(ws)
+                store = candle_store[symbol]
+                
+                if candle.get("is_closed", False):
+                    if store and store[-1]["time"] == formatted_candle["time"]:
+                        store[-1] = formatted_candle
+                    else:
+                        store.append(formatted_candle)
+                        if len(store) > N_CLOSED:
+                            store.pop(0)
+                
+                msg = json.dumps({
+                    "symbol": symbol, 
+                    "history": store,
+                    "forming": formatted_candle if not candle.get("is_closed") else None
+                })
+                
+                for ws in subscribers[:]:
+                    try:
+                        await ws.send_text(msg)
+                    except Exception:
+                        if ws in subscribers:
+                            subscribers.remove(ws)
 
-    except Exception as e:
-        print(f"[{symbol}] stream error: {e!r}. Reconnecting in 5 seconds...")
-        await asyncio.sleep(5)
-        # Recursive call to restart the stream on error
-        asyncio.create_task(stream_aligned_candles(client, symbol))
-
+        except Exception as e:
+            print(f"[{symbol}] stream error: {e!r}. Reconnecting in 5 seconds...")
+            await asyncio.sleep(5)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -92,7 +87,6 @@ async def lifespan(app: FastAPI):
             t.cancel()
         print("[lifespan] shutdown")
 
-
 app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
@@ -114,15 +108,9 @@ async def ip_info():
 @app.get("/speedtest")
 async def run_speedtest():
     try:
-        result = subprocess.run(
-            ["speedtest-cli", "--json"], 
-            capture_output=True, 
-            text=True, 
-            timeout=60
-        )
+        result = subprocess.run(["speedtest-cli", "--json"], capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
             return JSONResponse(content={"error": "Speedtest failed", "details": result.stderr}, status_code=500)
-        
         data = json.loads(result.stdout)
         return JSONResponse(content={
             "download_mbps": round(data["download"] / 1_000_000, 2),
@@ -131,8 +119,6 @@ async def run_speedtest():
             "isp": data["client"].get("isp", "Unknown"),
             "ip": data["client"].get("ip", "Unknown")
         })
-    except subprocess.TimeoutExpired:
-        return JSONResponse(content={"error": "Speedtest timed out"}, status_code=504)
     except Exception as e:
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
