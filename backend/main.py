@@ -20,10 +20,8 @@ DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
 DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
 
-# 20 SSIDs (2 per proxy)
 SSIDS = [os.environ.get(f"SSID_{i}") for i in range(20)]
 
-# 40 assets (2 per SSID)
 ASSET_PAIRS = [
     ["AUDUSD_otc", "EURCHF_otc"], ["EURGBP_otc", "GBPUSD_otc"],
     ["USDJPY_otc", "USDCAD_otc"], ["NZDUSD_otc", "AUDJPY_otc"],
@@ -111,8 +109,7 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
     if not ssid:
         print(f"[{label}] SSID not set. Skipping.")
         return
-    # For 20 SSIDs on 10 proxies, SSIDs 0-9 use ports 10001-10010, SSIDs 10-19 use the same ports.
-    port = DECODO_PORTS[proxy_idx % len(DECODO_PORTS)] 
+    port = DECODO_PORTS[proxy_idx % len(DECODO_PORTS)]
     proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{port}"
     config = Config(proxy=proxy_url)
     print(f"[{label}] Connecting via proxy port {port}...")
@@ -123,7 +120,8 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
             tasks = []
             for a in assets:
                 tasks.append(asyncio.create_task(stream_live_ticks(client, a)))
-                tasks.append(asyncio.create_task(stream_aligned_ticks(client, a)))
+                # FIX: was stream_aligned_ticks, must be stream_aligned_candles
+                tasks.append(asyncio.create_task(stream_aligned_candles(client, a)))
             await asyncio.gather(*tasks)
     except Exception as e:
         print(f"[{label}] connection failed: {e!r}")
@@ -132,7 +130,6 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
 async def lifespan(app: FastAPI):
     print("[lifespan] Test 7: 20 SSIDs on 10 proxy IPs launching...")
     for i in range(20):
-        # Stagger by 4 seconds: first starts immediately, 20th starts at 76s.
         asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 4))
     yield
 
