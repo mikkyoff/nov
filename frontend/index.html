@@ -2,13 +2,13 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>PocketOption - Multi Asset Test</title>
+  <title>PocketOption - Multi Asset Test 5</title>
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     body { margin: 0; background: #131722; font-family: sans-serif; color: #d1d4dc; }
     .header { padding: 10px; text-align: center; background: #1e222d; border-bottom: 1px solid #2a2e39; }
-    .grid-container { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; height: calc(100vh - 40px); gap: 2px; background: #2a2e39; }
-    .panel { background: #131722; display: flex; flex-direction: column; position: relative; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); gap: 2px; background: #2a2e39; height: calc(100vh - 40px); overflow-y: auto; }
+    .panel { background: #131722; display: flex; flex-direction: column; position: relative; min-height: 300px; }
     .title { padding: 6px 12px; font-size: 12px; border-bottom: 1px solid #2a2e39; background: #161a25; }
     .main-chart { flex: 3; }
     .rsi-chart { flex: 1; border-top: 1px solid #2a2e39; }
@@ -16,123 +16,98 @@
 </head>
 <body>
 <div class="header" id="status">Connecting to server...</div>
-<div class="grid-container" id="grid">
-  <!-- Panels generated dynamically -->
-</div>
+<div class="grid" id="grid"></div>
 <script>
-  const symbols = ["AUDUSD_otc", "EURCHF_otc", "EURGBP_otc", "GBPUSD_otc"];
-  const series = {};
-  const ema6Series = {};
-  const ema18Series = {};
-  const bbUpperSeries = {};
-  const bbLowerSeries = {};
-  const rsiSeries = {};
-  const indicatorStore = {};
+  // Only these symbols get charts. Add or remove to match your test.
+  const symbols = [
+    "AUDUSD_otc", "EURCHF_otc",
+    "EURGBP_otc", "GBPUSD_otc",
+    "USDJPY_otc", "USDCAD_otc",
+    "NZDUSD_otc", "AUDJPY_otc"
+  ];
+  const series = {}, ema6S = {}, ema18S = {}, bbUS = {}, bbLS = {}, rsiS = {}, store = {};
 
-  const commonLayout = { background: { color: '#131722' }, textColor: '#d1d4dc' };
-  const commonGrid = { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } };
+  const layout = { background: { color: '#131722' }, textColor: '#d1d4dc' };
+  const grid = { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } };
 
-  function initCharts() {
-    const grid = document.getElementById('grid');
+  function fmt(c) {
+    if (!c) return null;
+    let t = c.time;
+    if (typeof t === 'string') t = Math.floor(new Date(t.replace(' ', 'T') + 'Z').getTime() / 1000);
+    if (t > 1e11) t = Math.floor(t / 1000);
+    return { time: t, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) };
+  }
+
+  function initGrid() {
+    const g = document.getElementById('grid');
     symbols.forEach(sym => {
-      const panel = document.createElement('div');
-      panel.className = 'panel';
-      panel.innerHTML = `
-        <div class="title">${sym} · 15s · EMA 6/18 · BB · RSI</div>
-        <div class="main-chart" id="main-${sym}"></div>
-        <div class="rsi-chart" id="rsi-${sym}"></div>
-      `;
-      grid.appendChild(panel);
+      const p = document.createElement('div');
+      p.className = 'panel';
+      p.innerHTML = `<div class="title">${sym} · 15s</div><div class="main-chart" id="m-${sym}"></div><div class="rsi-chart" id="r-${sym}"></div>`;
+      g.appendChild(p);
 
-      // Main Chart
-      const chart = LightweightCharts.createChart(document.getElementById(`main-${sym}`), {
-        layout: commonLayout, grid: commonGrid,
-        timeScale: { timeVisible: true, secondsVisible: true },
-      });
-      series[sym] = chart.addCandlestickSeries({ upColor: '#26a69a', downColor: '#ef5350', borderVisible: false });
-      ema6Series[sym] = chart.addLineSeries({ color: '#FFD700', lineWidth: 1 });
-      ema18Series[sym] = chart.addLineSeries({ color: '#FF69B4', lineWidth: 1 });
-      bbUpperSeries[sym] = chart.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2 });
-      bbLowerSeries[sym] = chart.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2 });
+      const c = LightweightCharts.createChart(document.getElementById(`m-${sym}`), { layout, grid, timeScale: { timeVisible: true, secondsVisible: true } });
+      series[sym] = c.addCandlestickSeries({ upColor: '#26a69a', downColor: '#ef5350', borderVisible: false });
+      ema6S[sym] = c.addLineSeries({ color: '#FFD700', lineWidth: 1 });
+      ema18S[sym] = c.addLineSeries({ color: '#FF69B4', lineWidth: 1 });
+      bbUS[sym] = c.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2 });
+      bbLS[sym] = c.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2 });
 
-      // RSI Chart
-      const rsiChart = LightweightCharts.createChart(document.getElementById(`rsi-${sym}`), {
-        layout: commonLayout, grid: commonGrid,
-        timeScale: { timeVisible: false },
-        rightPriceScale: { scaleMargins: { top: 0.1, bottom: 0.1 } },
-      });
-      rsiSeries[sym] = rsiChart.addLineSeries({ color: '#9B59B6', lineWidth: 2 });
-      rsiSeries[sym].createPriceLine({ price: 70, color: '#ef5350', lineStyle: 2 });
-      rsiSeries[sym].createPriceLine({ price: 30, color: '#26a69a', lineStyle: 2 });
+      const rc = LightweightCharts.createChart(document.getElementById(`r-${sym}`), { layout, grid, timeScale: { timeVisible: false }, rightPriceScale: { scaleMargins: { top: 0.1, bottom: 0.1 } } });
+      rsiS[sym] = rc.addLineSeries({ color: '#9B59B6', lineWidth: 2 });
+      rsiS[sym].createPriceLine({ price: 70, color: '#ef5350', lineStyle: 2 });
+      rsiS[sym].createPriceLine({ price: 30, color: '#26a69a', lineStyle: 2 });
 
-      indicatorStore[sym] = { ema6: [], ema18: [], bbUp: [], bbLow: [], rsi: [], prev6: 0, prev18: 0, bbWindow: [], avgGain: 0, avgLoss: 0 };
+      store[sym] = { ema6: [], ema18: [], bbU: [], bbL: [], rsi: [], p6: 0, p18: 0, bbw: [], ag: 0, al: 0 };
     });
   }
 
-  function formatCandle(c) {
-    if (!c) return null;
-    let epoch = c.time;
-    if (typeof epoch === 'string') epoch = Math.floor(new Date(epoch.replace(' ', 'T') + 'Z').getTime() / 1000);
-    if (epoch > 1e11) epoch = Math.floor(epoch / 1000);
-    return { time: epoch, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) };
-  }
-
-  function calcIndicators(data, store) {
-    let ema6 = [], ema18 = [], bbUp = [], bbLow = [], rsi = [];
-    let k6 = 2 / 7, k18 = 2 / 19;
-    let p6 = data[0].close, p18 = data[0].close;
-    let gains = 0, losses = 0;
-
+  function calc(data, s) {
+    const e6 = [], e18 = [], bU = [], bL = [], rsi = [];
+    let p6 = data[0].close, p18 = data[0].close, ag = 0, al = 0;
     for (let i = 0; i < data.length; i++) {
       const c = data[i];
-      if (i === 0) { ema6.push({ time: c.time, value: c.close }); ema18.push({ time: c.time, value: c.close }); }
+      if (i === 0) { e6.push({ time: c.time, value: c.close }); e18.push({ time: c.time, value: c.close }); }
       else {
-        p6 = (c.close - p6) * k6 + p6; p18 = (c.close - p18) * k18 + p18;
-        ema6.push({ time: c.time, value: p6 }); ema18.push({ time: c.time, value: p18 });
+        p6 = (c.close - p6) * (2 / 7) + p6; p18 = (c.close - p18) * (2 / 19) + p18;
+        e6.push({ time: c.time, value: p6 }); e18.push({ time: c.time, value: p18 });
       }
-      store.bbWindow.push(c.close);
-      if (store.bbWindow.length > 20) store.bbWindow.shift();
-      if (store.bbWindow.length === 20) {
-        const sma = store.bbWindow.reduce((a, b) => a + b, 0) / 20;
-        const std = Math.sqrt(store.bbWindow.reduce((a, b) => a + Math.pow(b - sma, 2), 0) / 20);
-        bbUp.push({ time: c.time, value: sma + 2 * std }); bbLow.push({ time: c.time, value: sma - 2 * std });
+      s.bbw.push(c.close); if (s.bbw.length > 20) s.bbw.shift();
+      if (s.bbw.length === 20) {
+        const sma = s.bbw.reduce((a, b) => a + b, 0) / 20;
+        const sd = Math.sqrt(s.bbw.reduce((a, b) => a + Math.pow(b - sma, 2), 0) / 20);
+        bU.push({ time: c.time, value: sma + 2 * sd }); bL.push({ time: c.time, value: sma - 2 * sd });
       }
       if (i > 0) {
         const ch = c.close - data[i - 1].close;
-        gains += ch > 0 ? ch : 0; losses += ch < 0 ? -ch : 0;
-        if (i === 13) { gains /= 14; losses /= 14; rsi.push({ time: c.time, value: 100 - 100 / (1 + gains / (losses || 1)) }); }
-        else if (i > 13) { gains = (gains * 13 + (ch > 0 ? ch : 0)) / 14; losses = (losses * 13 + (ch < 0 ? -ch : 0)) / 14; rsi.push({ time: c.time, value: 100 - 100 / (1 + gains / (losses || 1)) }); }
+        ag += ch > 0 ? ch : 0; al += ch < 0 ? -ch : 0;
+        if (i === 13) { ag /= 14; al /= 14; rsi.push({ time: c.time, value: 100 - 100 / (1 + ag / (al || 1)) }); }
+        else if (i > 13) { ag = (ag * 13 + (ch > 0 ? ch : 0)) / 14; al = (al * 13 + (ch < 0 ? -ch : 0)) / 14; rsi.push({ time: c.time, value: 100 - 100 / (1 + ag / (al || 1)) }); }
       }
     }
-    store.ema6 = ema6; store.ema18 = ema18; store.bbUp = bbUp; store.bbLow = bbLow; store.rsi = rsi;
-    store.prev6 = p6; store.prev18 = p18; store.avgGain = gains; store.avgLoss = losses;
+    s.ema6 = e6; s.ema18 = e18; s.bbU = bU; s.bbL = bL; s.rsi = rsi; s.p6 = p6; s.p18 = p18; s.ag = ag; s.al = al;
   }
 
-  initCharts();
+  initGrid();
   const ws = new WebSocket(`wss://${location.host}/ws`);
   ws.onopen = () => document.getElementById('status').innerText = "Connected. Streaming...";
-
-  ws.onmessage = (event) => {
-    const msg = JSON.parse(event.data);
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
     const sym = msg.symbol;
     if (!series[sym]) return;
-
     if (msg.history && msg.history.length > 0) {
-      const history = msg.history.map(formatCandle).filter(c => c && !isNaN(c.close));
-      series[sym].setData(history);
-      calcIndicators(history, indicatorStore[sym]);
-      ema6Series[sym].setData(indicatorStore[sym].ema6);
-      ema18Series[sym].setData(indicatorStore[sym].ema18);
-      bbUpperSeries[sym].setData(indicatorStore[sym].bbUp);
-      bbLowerSeries[sym].setData(indicatorStore[sym].bbLow);
-      rsiSeries[sym].setData(indicatorStore[sym].rsi);
+      const h = msg.history.map(fmt).filter(c => c && !isNaN(c.close));
+      series[sym].setData(h);
+      calc(h, store[sym]);
+      ema6S[sym].setData(store[sym].ema6);
+      ema18S[sym].setData(store[sym].ema18);
+      bbUS[sym].setData(store[sym].bbU);
+      bbLS[sym].setData(store[sym].bbL);
+      rsiS[sym].setData(store[sym].rsi);
     }
-
     if (msg.forming) {
-      const f = formatCandle(msg.forming);
-      if (!f || isNaN(f.close)) return;
-      series[sym].update(f);
-      // Note: For simplicity in this multi-chart test, indicators update on candle close from history payload
+      const f = fmt(msg.forming);
+      if (f && !isNaN(f.close)) series[sym].update(f);
     }
   };
 </script>
