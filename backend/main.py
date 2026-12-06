@@ -12,86 +12,69 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from BinaryOptionsToolsV2 import PocketOptionAsync
+from BinaryOptionsToolsV2.config import Config
 
-SSID = os.environ.get("POCKET_OPTION_SSID")
-SYMBOLS = ["AUDUSD_otc", "EURCHF_otc"]
-PERIOD = 900
+# --- CONFIGURATION ---
+PERIOD = 15
 N_CLOSED = 100
 
-candle_store = {s: [] for s in SYMBOLS}
+# Store data for all 40 assets
+candle_store = {}
 subscribers: list[WebSocket] = []
 
-async def stream_live_ticks(client: PocketOptionAsync, symbol: str):
-    """Subscribes to raw ticks to build the live, moving forming candle."""
-    print(f"[{symbol}] starting live tick stream (forming candle)...")
-    
+# Decodo Proxy Configuration
+DECODO_USER = "spgrhs0170"
+DECODO_PASS = "oq9ie0GowL6fSf8qO+"
+DECODO_HOST = "dc.decodo.com"
+DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
+
+# Mapping: proxy index -> Semaphore(2)
+proxy_semaphores = {i: asyncio.Semaphore(2) for i in range(len(DECODO_PORTS))}
+
+# Asset pool provided by user
+ALL_ASSETS = [
+    "AEDCNY_otc", "AUDCAD_otc", "AUDCHF_otc", "AUDJPY_otc", "AUDNZD_otc", "AUDUSD_otc",
+    "BHDCNY_otc", "CADCHF_otc", "CADJPY_otc", "CHFJPY_otc", "CHFNOK_otc", "EURCHF_otc",
+    "EURGBP_otc", "EURHUF_otc", "EURJPY_otc", "EURNZD_otc", "EURRUB_otc", "EURTRY_otc",
+    "EURUSD_otc", "GBPAUD_otc", "GBPJPY_otc", "GBPUSD_otc", "IRRUSD_otc", "JODCNY_otc",
+    "LBPUSD_otc", "MADUSD_otc", "NZDJPY_otc", "NZDUSD_otc", "OMRCNY_otc", "QARCNY_otc",
+    "SARCNY_otc", "SYPUSD_otc", "TNDUSD_otc", "USDARS_otc", "USDBDT_otc", "USDBRL_otc",
+    "USDCAD_otc", "USDCHF_otc", "USDCLP_otc", "USDCNH_otc", "USDCOP_otc", "USDDZD_otc",
+    "USDEGP_otc", "USDIDR_otc", "USDINR_otc", "USDJPY_otc", "USDMXN_otc", "USDMYR_otc",
+    "USDPHP_otc", "USDPKR_otc", "USDRUB_otc", "USDSGD_otc", "USDTHB_otc", "USDVND_otc",
+    "YERUSD_otc", "NGNUSD_otc"
+]
+
+# Generate 20 distinct pairs of assets (40 assets total)
+# We just take the first 40 from the list and chunk them into pairs.
+# You can shuffle these if you want randomness every deploy.
+ASSET_PAIRS = [ALL_ASSETS[i:i+2] for i in range(0, 40, 2)]
+
+async def stream_asset(client: PocketOptionAsync, symbol: str):
+    """Streams a single asset and builds live candles."""
+    print(f"[{symbol}] stream started.")
     current_bucket = None
     forming_candle = None
 
     while True:
         try:
-            stream = await client.subscribe_symbol(symbol)
-            
-            async for tick in stream:
-                # Use local time to bucket the ticks into 15s chunks
-                now_ts = time.time()
-                bucket_start = int(now_ts // PERIOD) * PERIOD
-                
-                price = float(tick.get("close", tick.get("price", 0.0)))
-                if price == 0.0:
-                    continue
-                
-                if current_bucket is None or bucket_start > current_bucket:
-                    current_bucket = bucket_start
-                    forming_candle = {
-                        "time": bucket_start,
-                        "open": price, "high": price, "low": price, "close": price
-                    }
-                else:
-                    forming_candle["high"] = max(forming_candle["high"], price)
-                    forming_candle["low"] = min(forming_candle["low"], price)
-                    forming_candle["close"] = price
-
-                # Broadcast the live forming candle to the frontend
-                msg = json.dumps({
-                    "symbol": symbol, 
-                    "history": candle_store[symbol],
-                    "forming": forming_candle
-                })
-                for ws in subscribers[:]:
-                    try:
-                        await ws.send_text(msg)
-                    except Exception:
-                        if ws in subscribers:
-                            subscribers.remove(ws)
-                            
-                await asyncio.sleep(0.01)
-                
-        except Exception as e:
-            print(f"[{symbol}] tick stream error: {e!r}. Reconnecting in 5s...")
-            await asyncio.sleep(5)
-
-async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
-    """Subscribes to the time-aligned stream to lock in exact closed candles."""
-    print(f"[{symbol}] starting broker-aligned stream (closed candles)...")
-    
-    while True:
-        try:
             subscription = await client.subscribe_symbol_time_aligned(
-                symbol, 
-                timedelta(seconds=PERIOD)
+                symbol, timedelta(seconds=PERIOD)
             )
             
             async for candle in subscription:
-                if candle.get("is_closed", False):
-                    formatted_candle = {
-                        "time": int(candle["timestamp"]),
-                        "open": float(candle["open"]),
-                        "high": float(candle["high"]),
-                        "low": float(candle["low"]),
-                        "close": float(candle["close"]),
-                    }
+                formatted_candle = {
+                    "time": int(candle["timestamp"]),
+                    "open": float(candle["open"]),
+                    "high": float(candle["high"]),
+                    "low": float(candle["low"]),
+                    "close": float(candle["close"]),
+                }
 
+                if symbol not in candle_store:
+                    candle_store[symbol] = []
+
+                if candle.get("is_closed", False):
                     store = candle_store[symbol]
                     if store and store[-1]["time"] == formatted_candle["time"]:
                         store[-1] = formatted_candle
@@ -99,50 +82,84 @@ async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
                         store.append(formatted_candle)
                         if len(store) > N_CLOSED:
                             store.pop(0)
-                    
-                    # Broadcast the newly locked history
-                    msg = json.dumps({
-                        "symbol": symbol, 
-                        "history": store,
-                        "forming": None
-                    })
-                    for ws in subscribers[:]:
-                        try:
-                            await ws.send_text(msg)
-                        except Exception:
-                            if ws in subscribers:
-                                subscribers.remove(ws)
-
+                
+                # Broadcast to frontend if anyone is listening
+                msg = json.dumps({
+                    "symbol": symbol, 
+                    "history": candle_store.get(symbol, []),
+                    "forming": formatted_candle if not candle.get("is_closed") else None
+                })
+                for ws in subscribers[:]:
+                    try:
+                        await ws.send_text(msg)
+                    except Exception:
+                        if ws in subscribers:
+                            subscribers.remove(ws)
+                        
         except Exception as e:
-            print(f"[{symbol}] aligned stream error: {e!r}. Reconnecting in 5s...")
+            print(f"[{symbol}] stream error: {e!r}. Reconnecting in 5s...")
             await asyncio.sleep(5)
+
+async def ssid_worker(proxy_idx: int, ssid: str, assets: list[str]):
+    """Handles one SSID, connecting via the specified proxy, and streams its assets."""
+    sem = proxy_semaphores[proxy_idx]
+    port = DECODO_PORTS[proxy_idx]
+    proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{port}"
+    
+    async with sem:
+        print(f"[Proxy {port}] Acquired slot for SSID: {ssid[:15]}...")
+        try:
+            # Configure the proxy in the library
+            config = Config(proxy=proxy_url)
+            
+            async with PocketOptionAsync(ssid, config=config) as client:
+                await client.wait_for_assets()
+                
+                # Create a task for each asset assigned to this SSID
+                tasks = [asyncio.create_task(stream_asset(client, asset)) for asset in assets]
+                
+                # Keep running until cancelled
+                await asyncio.gather(*tasks)
+                
+        except Exception as e:
+            print(f"[Proxy {port}] SSID {ssid[:10]} failed: {e}")
+        finally:
+            print(f"[Proxy {port}] Released slot for SSID: {ssid[:15]}...")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not SSID:
-        raise RuntimeError("POCKET_OPTION_SSID environment variable is not set")
+    print("[lifespan] Starting massive proxy test...")
     
-    async with PocketOptionAsync(SSID) as client:
-        print("[lifespan] Connected. Waiting for assets to load...")
+    tasks = []
+    # We have 10 proxies, 2 SSIDs per proxy (A and B) = 20 SSIDs
+    for i in range(len(DECODO_PORTS)):
+        proxy_idx = i
         
-        try:
-            await client.wait_for_assets()
-        except Exception as e:
-            print(f"[lifespan] wait_for_assets warning: {e}")
+        # We assume each proxy has 2 SSIDs stored in env vars
+        # e.g., SSID_0A, SSID_0B, SSID_1A, SSID_1B...
+        for suffix in ["A", "B"]:
+            env_key = f"SSID_{i}{suffix}"
+            ssid = os.environ.get(env_key)
             
-        tasks = []
-        for s in SYMBOLS:
-            # Start both streams for each symbol concurrently
-            tasks.append(asyncio.create_task(stream_live_ticks(client, s)))
-            tasks.append(asyncio.create_task(stream_aligned_candles(client, s)))
+            if not ssid:
+                print(f"Missing env var {env_key}. Skipping.")
+                continue
+                
+            # Pick the next pair of assets from the ASSET_PAIRS list
+            pair_index = (i * 2) + (0 if suffix == "A" else 1)
+            assets = ASSET_PAIRS[pair_index]
             
-        print("[lifespan] live and aligned streams started")
-        
-        yield
-        
-        for t in tasks:
-            t.cancel()
-        print("[lifespan] shutdown")
+            print(f"Assigning {env_key} (Proxy {DECODO_PORTS[proxy_idx]}) -> Assets: {assets}")
+            
+            task = asyncio.create_task(ssid_worker(proxy_idx, ssid, assets))
+            tasks.append(task)
+    
+    print(f"[lifespan] Launched {len(tasks)} SSID workers.")
+    yield
+    
+    for t in tasks:
+        t.cancel()
+    print("[lifespan] shutdown")
 
 app = FastAPI(lifespan=lifespan)
 
@@ -150,67 +167,20 @@ app = FastAPI(lifespan=lifespan)
 async def health():
     return JSONResponse({
         "status": "ok", 
-        "symbols": {s: len(candle_store[s]) for s in SYMBOLS}
+        "active_assets": len(candle_store),
+        "symbols": list(candle_store.keys())
     })
-
-@app.get("/ip-info")
-async def ip_info():
-    try:
-        async with httpx.AsyncClient() as client_http:
-            resp = await client_http.get("https://ipinfo.io/json", timeout=10.0)
-            return JSONResponse(content=resp.json())
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
-
-@app.get("/speedtest")
-async def run_speedtest():
-    try:
-        result = subprocess.run(
-            ["speedtest-cli", "--json"], 
-            capture_output=True, 
-            text=True, 
-            timeout=60
-        )
-        if result.returncode != 0:
-            return JSONResponse(content={"error": "Speedtest failed", "details": result.stderr}, status_code=500)
-        
-        data = json.loads(result.stdout)
-        return JSONResponse(content={
-            "download_mbps": round(data["download"] / 1_000_000, 2),
-            "upload_mbps": round(data["upload"] / 1_000_000, 2),
-            "ping_ms": data["ping"],
-            "isp": data["client"].get("isp", "Unknown"),
-            "ip": data["client"].get("ip", "Unknown")
-        })
-    except subprocess.TimeoutExpired:
-        return JSONResponse(content={"error": "Speedtest timed out"}, status_code=504)
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
-
-@app.get("/ping-pocket")
-async def ping_pocket():
-    hosts = ["api-eu.po.market", "api-us-south.po.market", "api-msk.po.market"]
-    results = {}
-    for host in hosts:
-        try:
-            start = time.time()
-            sock = socket.create_connection((host, 443), timeout=5)
-            end = time.time()
-            sock.close()
-            results[host] = round((end - start) * 1000, 2)
-        except Exception as e:
-            results[host] = f"Failed: {e}"
-    return JSONResponse(content=results)
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     subscribers.append(ws)
     try:
-        for symbol in SYMBOLS:
+        # Send whatever we have in memory immediately
+        for symbol, history in candle_store.items():
             await ws.send_text(json.dumps({
                 "symbol": symbol, 
-                "history": candle_store[symbol],
+                "history": history,
                 "forming": None
             }))
         while True:
