@@ -1,7 +1,5 @@
 fastapi
 uvicorn[standard]
 websockets
-pandas
 httpx
-speedtest-cli
 binaryoptionstoolsv2==0.2.18
