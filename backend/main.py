@@ -14,7 +14,7 @@ PERIOD = 15
 N_CLOSED = 100
 
 SSID = os.environ.get("SSID_0")
-ASSETS = ["AEDCNY_otc", "AUDCAD_otc"]
+ASSETS = ["AUDUSD_otc", "EURCHF_otc"]
 
 DECODO_USER = "spgrhs0170"
 DECODO_PASS = "oq9ie0GowL6fSf8qO+"
