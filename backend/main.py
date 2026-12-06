@@ -4,8 +4,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import time
-
-import httpx  # <-- added for the egress check
+import httpx
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -19,19 +18,23 @@ N_CLOSED = 100
 DECODO_USER = "spgrhs0170"
 DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
-DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008]
+DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
 
-SSIDS = [os.environ.get(f"SSID_{i}") for i in range(8)]
+# 20 SSIDs (2 per proxy)
+SSIDS = [os.environ.get(f"SSID_{i}") for i in range(20)]
 
+# 40 assets (2 per SSID)
 ASSET_PAIRS = [
-    ["AUDUSD_otc", "EURCHF_otc"],
-    ["EURGBP_otc", "GBPUSD_otc"],
-    ["USDJPY_otc", "USDCAD_otc"],
-    ["NZDUSD_otc", "AUDJPY_otc"],
-    ["AUDCAD_otc", "AUDCHF_otc"],
-    ["EURJPY_otc", "EURNZD_otc"],
-    ["CADJPY_otc", "CHFJPY_otc"],
-    ["EURHUF_otc", "EURTRY_otc"],
+    ["AUDUSD_otc", "EURCHF_otc"], ["EURGBP_otc", "GBPUSD_otc"],
+    ["USDJPY_otc", "USDCAD_otc"], ["NZDUSD_otc", "AUDJPY_otc"],
+    ["AUDCAD_otc", "AUDCHF_otc"], ["EURJPY_otc", "EURNZD_otc"],
+    ["CADJPY_otc", "CHFJPY_otc"], ["EURHUF_otc", "EURTRY_otc"],
+    ["CHFNOK_otc", "EURRUB_otc"], ["USDSGD_otc", "USDCNH_otc"],
+    ["USDINR_otc", "USDTRY_otc"], ["USDMXN_otc", "USDZAR_otc"],
+    ["GBPAUD_otc", "GBPCAD_otc"], ["GBPCHF_otc", "GBPJPY_otc"],
+    ["EURCAD_otc", "EURCHF_otc"], ["EURGBP_otc", "EURJPY_otc"],
+    ["AUDNZD_otc", "AUDCAD_otc"], ["NZDJPY_otc", "NZDUSD_otc"],
+    ["USDCHF_otc", "USDJPY_otc"], ["EURUSD_otc", "AUDUSD_otc"]
 ]
 
 candle_store = {}
@@ -108,7 +111,8 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
     if not ssid:
         print(f"[{label}] SSID not set. Skipping.")
         return
-    port = DECODO_PORTS[proxy_idx]
+    # For 20 SSIDs on 10 proxies, SSIDs 0-9 use ports 10001-10010, SSIDs 10-19 use the same ports.
+    port = DECODO_PORTS[proxy_idx % len(DECODO_PORTS)] 
     proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{port}"
     config = Config(proxy=proxy_url)
     print(f"[{label}] Connecting via proxy port {port}...")
@@ -119,16 +123,17 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
             tasks = []
             for a in assets:
                 tasks.append(asyncio.create_task(stream_live_ticks(client, a)))
-                tasks.append(asyncio.create_task(stream_aligned_candles(client, a)))
+                tasks.append(asyncio.create_task(stream_aligned_ticks(client, a)))
             await asyncio.gather(*tasks)
     except Exception as e:
         print(f"[{label}] connection failed: {e!r}")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Test 6: 8 SSIDs on 8 proxy IPs launching...")
-    for i in range(8):
-        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 5))
+    print("[lifespan] Test 7: 20 SSIDs on 10 proxy IPs launching...")
+    for i in range(20):
+        # Stagger by 4 seconds: first starts immediately, 20th starts at 76s.
+        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 4))
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -139,36 +144,20 @@ async def health():
 
 @app.get("/egress-check")
 async def egress_check():
-    """Prove whether Decodo is actually routing traffic from this container."""
     proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:10001"
     result = {}
-
-    # Direct from Railway
     try:
         async with httpx.AsyncClient(timeout=10.0) as c:
             r = await c.get("https://api.ipify.org?format=json")
             result["direct"] = r.json()
     except Exception as e:
         result["direct"] = {"error": str(e)}
-
-    # Through Decodo proxy
     try:
         async with httpx.AsyncClient(proxy=proxy_url, timeout=10.0) as c:
             r = await c.get("https://api.ipify.org?format=json")
             result["proxied"] = r.json()
     except Exception as e:
         result["proxied"] = {"error": str(e)}
-
-    direct_ip = result.get("direct", {}).get("ip")
-    proxied_ip = result.get("proxied", {}).get("ip")
-
-    if proxied_ip is None:
-        result["verdict"] = "PROXY FAILED — could not reach api.ipify.org through Decodo"
-    elif direct_ip == proxied_ip:
-        result["verdict"] = "PROXY IGNORED — both requests exited from the same IP (Railway). Decodo is not being used."
-    else:
-        result["verdict"] = "PROXY WORKS — direct and proxied IPs differ, so Decodo is routing traffic."
-
     return JSONResponse(content=result)
 
 @app.websocket("/ws")
