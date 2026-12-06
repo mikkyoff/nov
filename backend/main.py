@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 import time
 
+import httpx  # <-- added for the egress check
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,18 +19,19 @@ N_CLOSED = 100
 DECODO_USER = "spgrhs0170"
 DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
-# 4 different proxy ports -> 4 different IPs
-DECODO_PORTS = [10001, 10002, 10003, 10004]
+DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008]
 
-# 4 SSIDs, one per proxy
-SSIDS = [os.environ.get(f"SSID_{i}") for i in range(4)]
+SSIDS = [os.environ.get(f"SSID_{i}") for i in range(8)]
 
-# 2 assets per SSID (8 total, all shown on the chart)
 ASSET_PAIRS = [
     ["AUDUSD_otc", "EURCHF_otc"],
     ["EURGBP_otc", "GBPUSD_otc"],
     ["USDJPY_otc", "USDCAD_otc"],
     ["NZDUSD_otc", "AUDJPY_otc"],
+    ["AUDCAD_otc", "AUDCHF_otc"],
+    ["EURJPY_otc", "EURNZD_otc"],
+    ["CADJPY_otc", "CHFJPY_otc"],
+    ["EURHUF_otc", "EURTRY_otc"],
 ]
 
 candle_store = {}
@@ -123,8 +126,8 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Test 5: 4 SSIDs on 4 proxy IPs launching...")
-    for i in range(4):
+    print("[lifespan] Test 6: 8 SSIDs on 8 proxy IPs launching...")
+    for i in range(8):
         asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 5))
     yield
 
@@ -133,6 +136,40 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/health")
 async def health():
     return JSONResponse({"status": "ok", "assets": list(candle_store.keys()), "count": len(candle_store)})
+
+@app.get("/egress-check")
+async def egress_check():
+    """Prove whether Decodo is actually routing traffic from this container."""
+    proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:10001"
+    result = {}
+
+    # Direct from Railway
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            r = await c.get("https://api.ipify.org?format=json")
+            result["direct"] = r.json()
+    except Exception as e:
+        result["direct"] = {"error": str(e)}
+
+    # Through Decodo proxy
+    try:
+        async with httpx.AsyncClient(proxy=proxy_url, timeout=10.0) as c:
+            r = await c.get("https://api.ipify.org?format=json")
+            result["proxied"] = r.json()
+    except Exception as e:
+        result["proxied"] = {"error": str(e)}
+
+    direct_ip = result.get("direct", {}).get("ip")
+    proxied_ip = result.get("proxied", {}).get("ip")
+
+    if proxied_ip is None:
+        result["verdict"] = "PROXY FAILED — could not reach api.ipify.org through Decodo"
+    elif direct_ip == proxied_ip:
+        result["verdict"] = "PROXY IGNORED — both requests exited from the same IP (Railway). Decodo is not being used."
+    else:
+        result["verdict"] = "PROXY WORKS — direct and proxied IPs differ, so Decodo is routing traffic."
+
+    return JSONResponse(content=result)
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
