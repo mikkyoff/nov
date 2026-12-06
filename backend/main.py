@@ -8,15 +8,18 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from BinaryOptionsToolsV2 import PocketOptionAsync
+from BinaryOptionsToolsV2.config import Config
 
 PERIOD = 15
 N_CLOSED = 100
 
-# SSID_A gets 2 assets, SSID_B gets 2 assets
-SSID_A = os.environ.get("SSID_A")
-SSID_B = os.environ.get("SSID_B")
-ASSETS_A = ["AEDCNY_otc", "AUDCAD_otc"]
-ASSETS_B = ["AUDCHF_otc", "AUDJPY_otc"]
+SSID = os.environ.get("SSID_0")
+ASSETS = ["AEDCNY_otc", "AUDCAD_otc"]
+
+DECODO_USER = "spgrhs0170"
+DECODO_PASS = "oq9ie0GowL6fSf8qO+"
+DECODO_HOST = "dc.decodo.com"
+PROXY_PORT = 10001
 
 candle_store = {}
 subscribers: list[WebSocket] = []
@@ -55,21 +58,23 @@ async def stream_asset(client: PocketOptionAsync, symbol: str):
             print(f"[{symbol}] stream error: {e!r}. Reconnecting in 5s...")
             await asyncio.sleep(5)
 
-async def run_ssid(ssid: str, assets: list[str], label: str):
-    if not ssid:
-        print(f"[{label}] SSID not set. Skipping.")
+async def run_proxy_worker():
+    if not SSID:
+        print("[proxy] SSID_0 not set. Aborting.")
         return
-    async with PocketOptionAsync(ssid) as client:
+    proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{PROXY_PORT}"
+    config = Config(proxy=proxy_url)
+    print(f"[proxy] Connecting via port {PROXY_PORT}...")
+    async with PocketOptionAsync(SSID, config=config) as client:
         await client.wait_for_assets()
-        print(f"[{label}] Connected. Streaming {assets}...")
-        tasks = [asyncio.create_task(stream_asset(client, a)) for a in assets]
+        print(f"[proxy] Connected. Streaming {ASSETS}...")
+        tasks = [asyncio.create_task(stream_asset(client, a)) for a in ASSETS]
         await asyncio.gather(*tasks)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    asyncio.create_task(run_ssid(SSID_A, ASSETS_A, "SSID_A"))
-    asyncio.create_task(run_ssid(SSID_B, ASSETS_B, "SSID_B"))
-    print("[lifespan] 2 SSID workers launched.")
+    asyncio.create_task(run_proxy_worker())
+    print("[lifespan] Proxy worker launched.")
     yield
     print("[lifespan] shutdown")
 
