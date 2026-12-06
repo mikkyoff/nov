@@ -1,11 +1,9 @@
 import asyncio
 import json
 import os
-import subprocess
 import httpx
-import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import timedelta
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -25,6 +23,7 @@ DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
 DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
 
+# 2 SSIDs per proxy
 proxy_semaphores = {i: asyncio.Semaphore(2) for i in range(len(DECODO_PORTS))}
 
 ALL_ASSETS = [
@@ -44,7 +43,6 @@ ASSET_PAIRS = [ALL_ASSETS[i:i+2] for i in range(0, 40, 2)]
 
 async def check_proxy_location(proxy_url: str, ssid_label: str, port: int):
     try:
-        # httpx with a strict 10-second timeout
         async with httpx.AsyncClient(proxies=proxy_url, timeout=10.0) as client:
             resp = await client.get("https://ipinfo.io/json")
             data = resp.json()
@@ -104,19 +102,15 @@ async def stream_asset(client: PocketOptionAsync, symbol: str):
             await asyncio.sleep(5)
 
 async def ssid_worker(proxy_idx: int, ssid: str, assets: list[str], ssid_label: str, delay: int):
-    # Stagger startup to prevent the Rust runtime from choking
     await asyncio.sleep(delay)
-    
     sem = proxy_semaphores[proxy_idx]
     port = DECODO_PORTS[proxy_idx]
     proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{port}"
     
     async with sem:
         print(f"[Proxy {port}] Acquired slot for {ssid_label}...")
-        
         geo = await check_proxy_location(proxy_url, ssid_label, port)
         proxy_geo_info[ssid_label] = geo
-        
         try:
             config = Config(proxy=proxy_url)
             async with PocketOptionAsync(ssid, config=config) as client:
@@ -131,7 +125,7 @@ async def ssid_worker(proxy_idx: int, ssid: str, assets: list[str], ssid_label: 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Launching staggered proxy workers...")
+    print("[lifespan] Launching staggered proxy workers (2 SSIDs per IP)...")
     tasks = []
     worker_count = 0
     
@@ -145,8 +139,7 @@ async def lifespan(app: FastAPI):
             pair_index = (i * 2) + (0 if suffix == "A" else 1)
             assets = ASSET_PAIRS[pair_index]
             
-            # Stagger each worker by 3 seconds to let the previous one connect
-            delay = worker_count * 3
+            delay = worker_count * 4
             print(f"Scheduling {env_key} (Proxy {DECODO_PORTS[i]}) in {delay}s -> Assets: {assets}")
             
             task = asyncio.create_task(ssid_worker(i, ssid, assets, env_key, delay))
@@ -155,7 +148,6 @@ async def lifespan(app: FastAPI):
 
     print(f"[lifespan] App is ready. {len(tasks)} workers scheduled.")
     yield
-    
     for t in tasks:
         t.cancel()
     print("[lifespan] shutdown")
