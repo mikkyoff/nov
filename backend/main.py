@@ -11,7 +11,7 @@ from BinaryOptionsToolsV2 import PocketOptionAsync
 
 SSID = os.environ.get("SSID_0")
 ASSETS = ["AUDUSD_otc", "EURCHF_otc", "EURGBP_otc", "GBPUSD_otc", "USDJPY_otc"]
-PERIOD = 15
+PERIOD = 60
 N_CLOSED = 100
 POLL_INTERVAL = 5  # Poll every 5 seconds
 
