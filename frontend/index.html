@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>PocketOption - Test 11</title>
+  <title>PocketOption - Sharded Test 12</title>
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     body { margin: 0; background: #131722; font-family: sans-serif; color: #d1d4dc; }
@@ -15,9 +15,13 @@
   </style>
 </head>
 <body>
-<div class="header" id="status">Connecting to server...</div>
+<div class="header" id="status">Connecting to two instances...</div>
 <div class="grid" id="grid"></div>
 <script>
+  // Replace these URLs with the actual Railway domains of the two instances.
+  const WS_URL_A = "wss://instance-a.up.railway.app/ws";
+  const WS_URL_B = "wss://instance-b.up.railway.app/ws";
+
   const series = {}, ema6S = {}, ema18S = {}, bbUS = {}, bbLS = {}, rsiS = {}, store = {};
   const layout = { background: { color: '#131722' }, textColor: '#d1d4dc' };
   const grid = { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } };
@@ -35,19 +39,16 @@
     p.className = 'panel';
     p.innerHTML = `<div class="title">${sym} · 15s</div><div class="main-chart" id="m-${sym}"></div><div class="rsi-chart" id="r-${sym}"></div>`;
     document.getElementById('grid').appendChild(p);
-
     const c = LightweightCharts.createChart(document.getElementById(`m-${sym}`), { layout, grid, timeScale: { timeVisible: true, secondsVisible: true } });
     series[sym] = c.addCandlestickSeries({ upColor: '#26a69a', downColor: '#ef5350', borderVisible: false });
     ema6S[sym] = c.addLineSeries({ color: '#FFD700', lineWidth: 1 });
     ema18S[sym] = c.addLineSeries({ color: '#FF69B4', lineWidth: 1 });
     bbUS[sym] = c.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2 });
     bbLS[sym] = c.addLineSeries({ color: '#4B9CD3', lineWidth: 1, lineStyle: 2 });
-
     const rc = LightweightCharts.createChart(document.getElementById(`r-${sym}`), { layout, grid, timeScale: { timeVisible: false }, rightPriceScale: { scaleMargins: { top: 0.1, bottom: 0.1 } } });
     rsiS[sym] = rc.addLineSeries({ color: '#9B59B6', lineWidth: 2 });
     rsiS[sym].createPriceLine({ price: 70, color: '#ef5350', lineStyle: 2 });
     rsiS[sym].createPriceLine({ price: 30, color: '#26a69a', lineStyle: 2 });
-
     store[sym] = { ema6: [], ema18: [], bbU: [], bbL: [], rsi: [], p6: 0, p18: 0, bbw: [], ag: 0, al: 0 };
   }
 
@@ -77,16 +78,10 @@
     s.ema6 = e6; s.ema18 = e18; s.bbU = bU; s.bbL = bL; s.rsi = rsi; s.p6 = p6; s.p18 = p18; s.ag = ag; s.al = al;
   }
 
-  const ws = new WebSocket(`wss://${location.host}/ws`);
-  ws.onopen = () => document.getElementById('status').innerText = "Connected. Streaming...";
-  ws.onmessage = (e) => {
+  function handleMessage(e) {
     const msg = JSON.parse(e.data);
     const sym = msg.symbol;
-
-    // If this is a brand new asset, create the chart
     if (!series[sym]) createChart(sym);
-
-    // Only set data if we actually have history
     if (msg.history && msg.history.length > 0) {
       const h = msg.history.map(fmt).filter(c => c && !isNaN(c.close));
       if (h.length > 0) {
@@ -103,7 +98,19 @@
       const f = fmt(msg.forming);
       if (f && !isNaN(f.close)) series[sym].update(f);
     }
+  }
+
+  // Connect to both instances
+  const wsA = new WebSocket(WS_URL_A);
+  wsA.onopen = () => console.log("Instance A connected");
+  wsA.onmessage = handleMessage;
+
+  const wsB = new WebSocket(WS_URL_B);
+  wsB.onopen = () => {
+    console.log("Instance B connected");
+    document.getElementById('status').innerText = "Connected to both instances.";
   };
+  wsB.onmessage = handleMessage;
 </script>
 </body>
 </html>
