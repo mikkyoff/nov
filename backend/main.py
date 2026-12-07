@@ -2,160 +2,91 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
-from datetime import timedelta
-import time
 import httpx
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from BinaryOptionsToolsV2 import PocketOptionAsync
-from BinaryOptionsToolsV2.config import Config
 
+SSID = os.environ.get("SSID_0")
+ASSETS = ["AUDUSD_otc", "EURCHF_otc", "EURGBP_otc", "GBPUSD_otc", "USDJPY_otc"]
 PERIOD = 15
 N_CLOSED = 100
-
-DECODO_USER = "spgrhs0170"
-DECODO_PASS = "oq9ie0GowL6fSf8qO+"
-DECODO_HOST = "dc.decodo.com"
-DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
-
-SSIDS = [os.environ.get(f"SSID_{i}") for i in range(20)]
-
-ASSET_PAIRS = [
-    ["AUDUSD_otc", "EURCHF_otc"], ["EURGBP_otc", "GBPUSD_otc"],
-    ["USDJPY_otc", "USDCAD_otc"], ["NZDUSD_otc", "AUDJPY_otc"],
-    ["AUDCAD_otc", "AUDCHF_otc"], ["EURJPY_otc", "EURNZD_otc"],
-    ["CADJPY_otc", "CHFJPY_otc"], ["EURHUF_otc", "EURTRY_otc"],
-    ["CHFNOK_otc", "EURRUB_otc"], ["USDSGD_otc", "USDCNH_otc"],
-    ["USDINR_otc", "USDTRY_otc"], ["USDMXN_otc", "USDZAR_otc"],
-    ["GBPAUD_otc", "GBPCAD_otc"], ["GBPCHF_otc", "GBPJPY_otc"],
-    ["EURCAD_otc", "EURCHF_otc"], ["EURGBP_otc", "EURJPY_otc"],
-    ["AUDNZD_otc", "AUDCAD_otc"], ["NZDJPY_otc", "NZDUSD_otc"],
-    ["USDCHF_otc", "USDJPY_otc"], ["EURUSD_otc", "AUDUSD_otc"]
-]
+POLL_INTERVAL = 5  # Poll every 5 seconds
 
 candle_store = {}
 subscribers: list[WebSocket] = []
 
-async def stream_live_ticks(client: PocketOptionAsync, symbol: str):
-    print(f"[{symbol}] tick stream started.")
-    current_bucket = None
-    forming = None
-    while True:
-        try:
-            stream = await client.subscribe_symbol(symbol)
-            async for tick in stream:
-                now_ts = time.time()
-                bucket_start = int(now_ts // PERIOD) * PERIOD
-                price = float(tick.get("close", tick.get("price", 0.0)))
-                if price == 0.0:
-                    continue
-                if current_bucket is None or bucket_start > current_bucket:
-                    current_bucket = bucket_start
-                    forming = {"time": bucket_start, "open": price, "high": price, "low": price, "close": price}
-                else:
-                    forming["high"] = max(forming["high"], price)
-                    forming["low"] = min(forming["low"], price)
-                    forming["close"] = price
-                msg = json.dumps({"symbol": symbol, "history": candle_store.get(symbol, []), "forming": forming})
-                for ws in subscribers[:]:
-                    try:
-                        await ws.send_text(msg)
-                    except Exception:
-                        if ws in subscribers:
-                            subscribers.remove(ws)
-                await asyncio.sleep(0.05)
-        except Exception as e:
-            print(f"[{symbol}] tick stream error: {e!r}. Reconnecting in 5s...")
-            await asyncio.sleep(5)
-
-async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
-    print(f"[{symbol}] aligned stream started.")
-    while True:
-        try:
-            sub = await client.subscribe_symbol_time_aligned(symbol, timedelta(seconds=PERIOD))
-            async for candle in sub:
-                if candle.get("is_closed", False):
-                    formatted = {
-                        "time": int(candle["timestamp"]),
-                        "open": float(candle["open"]),
-                        "high": float(candle["high"]),
-                        "low": float(candle["low"]),
-                        "close": float(candle["close"]),
-                    }
-                    if symbol not in candle_store:
-                        candle_store[symbol] = []
-                    store = candle_store[symbol]
-                    if store and store[-1]["time"] == formatted["time"]:
-                        store[-1] = formatted
-                    else:
-                        store.append(formatted)
-                        if len(store) > N_CLOSED:
-                            store.pop(0)
-                    msg = json.dumps({"symbol": symbol, "history": store, "forming": None})
+async def poll_assets():
+    if not SSID:
+        print("[poll] SSID_0 not set. Aborting.")
+        return
+    
+    async with PocketOptionAsync(SSID) as client:
+        await client.wait_for_assets()
+        print(f"[poll] Connected. Polling {ASSETS} every {POLL_INTERVAL}s...")
+        
+        while True:
+            try:
+                # Fetch the latest 100 candles for all 5 assets in ONE call
+                feed = await client.candles_many(ASSETS, PERIOD, count=N_CLOSED)
+                
+                for symbol, candles in feed.items():
+                    if not candles:
+                        continue
+                    
+                    # Convert the snapshot to Lightweight Charts format
+                    converted = []
+                    for c in candles:
+                        t = c.get("time")
+                        # Fix millisecond timestamps if the API returns them
+                        if isinstance(t, str):
+                            from datetime import datetime
+                            dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
+                            epoch = int(dt.timestamp())
+                        else:
+                            epoch = int(t)
+                            if epoch > 1e11:
+                                epoch = epoch // 1000
+                                
+                        converted.append({
+                            "time": epoch,
+                            "open": float(c["open"]),
+                            "high": float(c["high"]),
+                            "low": float(c["low"]),
+                            "close": float(c["close"]),
+                        })
+                    
+                    candle_store[symbol] = converted
+                    
+                    # Broadcast the whole history (LW Charts will just update the last candle)
+                    msg = json.dumps({"symbol": symbol, "history": converted, "forming": None})
                     for ws in subscribers[:]:
                         try:
                             await ws.send_text(msg)
                         except Exception:
                             if ws in subscribers:
                                 subscribers.remove(ws)
-        except Exception as e:
-            print(f"[{symbol}] aligned stream error: {e!r}. Reconnecting in 5s...")
-            await asyncio.sleep(5)
-
-async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, delay: int):
-    await asyncio.sleep(delay)
-    if not ssid:
-        print(f"[{label}] SSID not set. Skipping.")
-        return
-    port = DECODO_PORTS[proxy_idx % len(DECODO_PORTS)]
-    proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{port}"
-    config = Config(proxy=proxy_url)
-    print(f"[{label}] Connecting via proxy port {port}...")
-    try:
-        async with PocketOptionAsync(ssid, config=config) as client:
-            await client.wait_for_assets()
-            print(f"[{label}] Connected. Streaming {assets}...")
-            tasks = []
-            for a in assets:
-                tasks.append(asyncio.create_task(stream_live_ticks(client, a)))
-                # FIX: was stream_aligned_ticks, must be stream_aligned_candles
-                tasks.append(asyncio.create_task(stream_aligned_candles(client, a)))
-            await asyncio.gather(*tasks)
-    except Exception as e:
-        print(f"[{label}] connection failed: {e!r}")
+                            
+                print(f"[poll] Snapshot updated for {len(candle_store)} assets.")
+            except Exception as e:
+                print(f"[poll] Error: {e!r}")
+            
+            await asyncio.sleep(POLL_INTERVAL)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Test 7: 20 SSIDs on 10 proxy IPs launching...")
-    for i in range(20):
-        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 4))
+    asyncio.create_task(poll_assets())
+    print("[lifespan] Polling worker launched.")
     yield
+    print("[lifespan] shutdown")
 
 app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    return JSONResponse({"status": "ok", "assets": list(candle_store.keys()), "count": len(candle_store)})
-
-@app.get("/egress-check")
-async def egress_check():
-    proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:10001"
-    result = {}
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as c:
-            r = await c.get("https://api.ipify.org?format=json")
-            result["direct"] = r.json()
-    except Exception as e:
-        result["direct"] = {"error": str(e)}
-    try:
-        async with httpx.AsyncClient(proxy=proxy_url, timeout=10.0) as c:
-            r = await c.get("https://api.ipify.org?format=json")
-            result["proxied"] = r.json()
-    except Exception as e:
-        result["proxied"] = {"error": str(e)}
-    return JSONResponse(content=result)
+    return JSONResponse({"status": "ok", "assets": list(candle_store.keys())})
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
