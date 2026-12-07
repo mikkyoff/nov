@@ -20,24 +20,25 @@ DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
 DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
 
-# 10 SSIDs (1 per proxy)
-SSIDS = [os.environ.get(f"SSID_{i}") for i in range(10)]
+# 20 SSIDs (2 per proxy)
+SSIDS = [os.environ.get(f"SSID_{i}") for i in range(20)]
 
-# 10 assets (1 per SSID)
-ASSETS = [
-    ["AUDUSD_otc"],
-    ["EURCHF_otc"],
-    ["EURGBP_otc"],
-    ["GBPUSD_otc"],
-    ["USDJPY_otc"],
-    ["USDCAD_otc"],
-    ["NZDUSD_otc"],
-    ["AUDJPY_otc"],
-    ["CADJPY_otc"],
-    ["CHFJPY_otc"],
+# 40 assets (2 per SSID)
+ASSET_PAIRS = [
+    ["AUDUSD_otc", "EURCHF_otc"], ["EURGBP_otc", "GBPUSD_otc"],
+    ["USDJPY_otc", "USDCAD_otc"], ["NZDUSD_otc", "AUDJPY_otc"],
+    ["AUDCAD_otc", "AUDCHF_otc"], ["EURJPY_otc", "EURNZD_otc"],
+    ["CADJPY_otc", "CHFJPY_otc"], ["EURHUF_otc", "EURTRY_otc"],
+    ["CHFNOK_otc", "EURRUB_otc"], ["USDSGD_otc", "USDCNH_otc"],
+    ["USDINR_otc", "USDTRY_otc"], ["USDMXN_otc", "USDZAR_otc"],
+    ["GBPAUD_otc", "GBPCAD_otc"], ["GBPCHF_otc", "GBPJPY_otc"],
+    ["EURCAD_otc", "EURCHF_otc"], ["EURGBP_otc", "EURJPY_otc"],
+    ["AUDNZD_otc", "AUDCAD_otc"], ["NZDJPY_otc", "NZDUSD_otc"],
+    ["USDCHF_otc", "USDJPY_otc"], ["EURUSD_otc", "AUDUSD_otc"]
 ]
 
-candle_store = {}
+# Pre-populate the store so the frontend always knows about all assets
+candle_store = {asset: [] for pair in ASSET_PAIRS for asset in pair}
 subscribers: list[WebSocket] = []
 
 async def stream_live_ticks(client: PocketOptionAsync, symbol: str):
@@ -86,8 +87,6 @@ async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
                         "low": float(candle["low"]),
                         "close": float(candle["close"]),
                     }
-                    if symbol not in candle_store:
-                        candle_store[symbol] = []
                     store = candle_store[symbol]
                     if store and store[-1]["time"] == formatted["time"]:
                         store[-1] = formatted
@@ -129,16 +128,17 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Test 10: 10 SSIDs on 10 proxy IPs launching (10s stagger)...")
-    for i in range(10):
-        asyncio.create_task(run_ssid(i, SSIDS[i], ASSETS[i], f"SSID_{i}", delay=i * 10))
+    print("[lifespan] Test 11: 20 SSIDs on 10 proxy IPs launching (10s stagger)...")
+    for i in range(20):
+        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 10))
     yield
 
 app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    return JSONResponse({"status": "ok", "assets": list(candle_store.keys()), "count": len(candle_store)})
+    active = [k for k, v in candle_store.items() if v]
+    return JSONResponse({"status": "ok", "assets": active, "count": len(active)})
 
 @app.get("/egress-check")
 async def egress_check():
