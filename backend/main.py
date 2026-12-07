@@ -18,23 +18,19 @@ N_CLOSED = 100
 DECODO_USER = "spgrhs0170"
 DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
-DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
+DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008]
 
-# Load 20 SSIDs
-SSIDS = [os.environ.get(f"SSID_{i}") for i in range(20)]
+SSIDS = [os.environ.get(f"SSID_{i}") for i in range(8)]
 
-# 40 assets (2 per SSID)
 ASSET_PAIRS = [
-    ["AUDUSD_otc", "EURCHF_otc"], ["EURGBP_otc", "GBPUSD_otc"],
-    ["USDJPY_otc", "USDCAD_otc"], ["NZDUSD_otc", "AUDJPY_otc"],
-    ["AUDCAD_otc", "AUDCHF_otc"], ["EURJPY_otc", "EURNZD_otc"],
-    ["CADJPY_otc", "CHFJPY_otc"], ["EURHUF_otc", "EURTRY_otc"],
-    ["CHFNOK_otc", "EURRUB_otc"], ["USDSGD_otc", "USDCNH_otc"],
-    ["USDINR_otc", "USDTRY_otc"], ["USDMXN_otc", "USDZAR_otc"],
-    ["GBPAUD_otc", "GBPCAD_otc"], ["GBPCHF_otc", "GBPJPY_otc"],
-    ["EURCAD_otc", "EURCHF_otc"], ["EURGBP_otc", "EURJPY_otc"],
-    ["AUDNZD_otc", "AUDCAD_otc"], ["NZDJPY_otc", "NZDUSD_otc"],
-    ["USDCHF_otc", "USDJPY_otc"], ["EURUSD_otc", "AUDUSD_otc"]
+    ["AUDUSD_otc", "EURCHF_otc"],
+    ["EURGBP_otc", "GBPUSD_otc"],
+    ["USDJPY_otc", "USDCAD_otc"],
+    ["NZDUSD_otc", "AUDJPY_otc"],
+    ["AUDCAD_otc", "AUDCHF_otc"],
+    ["EURJPY_otc", "EURNZD_otc"],
+    ["CADJPY_otc", "CHFJPY_otc"],
+    ["EURHUF_otc", "EURTRY_otc"],
 ]
 
 candle_store = {}
@@ -69,8 +65,8 @@ async def stream_live_ticks(client: PocketOptionAsync, symbol: str):
                             subscribers.remove(ws)
                 await asyncio.sleep(0.05)
         except Exception as e:
-            print(f"[{symbol}] tick stream error: {e!r}. Reconnecting in 5s...")
-            await asyncio.sleep(5)
+            print(f"[{symbol}] tick stream error: {e!r}. Backing off 10s...")
+            await asyncio.sleep(10)
 
 async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
     print(f"[{symbol}] aligned stream started.")
@@ -103,20 +99,17 @@ async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
                             if ws in subscribers:
                                 subscribers.remove(ws)
         except Exception as e:
-            print(f"[{symbol}] aligned stream error: {e!r}. Reconnecting in 5s...")
-            await asyncio.sleep(5)
+            print(f"[{symbol}] aligned stream error: {e!r}. Backing off 10s...")
+            await asyncio.sleep(10)
 
 async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, delay: int):
     await asyncio.sleep(delay)
     if not ssid:
         print(f"[{label}] SSID not set. Skipping.")
         return
-    
-    # Assign 2 SSIDs per proxy port (e.g., SSID_0 and SSID_10 both use port 10001)
     port = DECODO_PORTS[proxy_idx % len(DECODO_PORTS)]
     proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{port}"
     config = Config(proxy=proxy_url)
-    
     print(f"[{label}] Connecting via proxy port {port}...")
     try:
         async with PocketOptionAsync(ssid, config=config) as client:
@@ -125,7 +118,6 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
             tasks = []
             for a in assets:
                 tasks.append(asyncio.create_task(stream_live_ticks(client, a)))
-                # FIXED TYPO HERE
                 tasks.append(asyncio.create_task(stream_aligned_candles(client, a)))
             await asyncio.gather(*tasks)
     except Exception as e:
@@ -133,10 +125,9 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Test 7: 20 SSIDs on 10 proxy IPs launching...")
-    for i in range(20):
-        # 4 second stagger: last SSID starts at 76 seconds
-        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 4))
+    print("[lifespan] Test 9: 8 SSIDs on 8 proxy IPs launching with 10s backoff...")
+    for i in range(8):
+        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 6))
     yield
 
 app = FastAPI(lifespan=lifespan)
