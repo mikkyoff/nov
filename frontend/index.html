@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>PocketOption - Dynamic Multi Asset</title>
+  <title>PocketOption - Test 11</title>
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     body { margin: 0; background: #131722; font-family: sans-serif; color: #d1d4dc; }
@@ -30,7 +30,6 @@
     return { time: t, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) };
   }
 
-  // Creates a chart on the fly when a new asset arrives
   function createChart(sym) {
     const p = document.createElement('div');
     p.className = 'panel';
@@ -84,18 +83,21 @@
     const msg = JSON.parse(e.data);
     const sym = msg.symbol;
 
-    // If this is the first time we see this asset, create the chart
+    // If this is a brand new asset, create the chart
     if (!series[sym]) createChart(sym);
 
+    // Only set data if we actually have history
     if (msg.history && msg.history.length > 0) {
       const h = msg.history.map(fmt).filter(c => c && !isNaN(c.close));
-      series[sym].setData(h);
-      calc(h, store[sym]);
-      ema6S[sym].setData(store[sym].ema6);
-      ema18S[sym].setData(store[sym].ema18);
-      bbUS[sym].setData(store[sym].bbU);
-      bbLS[sym].setData(store[sym].bbL);
-      rsiS[sym].setData(store[sym].rsi);
+      if (h.length > 0) {
+        series[sym].setData(h);
+        calc(h, store[sym]);
+        ema6S[sym].setData(store[sym].ema6);
+        ema18S[sym].setData(store[sym].ema18);
+        bbUS[sym].setData(store[sym].bbU);
+        bbLS[sym].setData(store[sym].bbL);
+        rsiS[sym].setData(store[sym].rsi);
+      }
     }
     if (msg.forming) {
       const f = fmt(msg.forming);
