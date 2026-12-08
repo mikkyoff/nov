@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>PocketOption - Split 40</title>
+  <title>PocketOption - Test 14</title>
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     body { margin: 0; background: #131722; font-family: sans-serif; color: #d1d4dc; }
@@ -15,13 +15,9 @@
   </style>
 </head>
 <body>
-<div class="header" id="status">Connecting to two instances...</div>
+<div class="header" id="status">Connecting to server...</div>
 <div class="grid" id="grid"></div>
 <script>
-  // REPLACE THESE WITH THE ACTUAL RAILWAY DOMAINS AFTER DEPLOYMENT
-  const WS_URL_A = "wss://https://nov-production-59892cb3.up.railway.app/ws";
-  const WS_URL_B = "wss://https://nov-production-97af9fa9.up.railway.app/ws";
-
   const series = {}, ema6S = {}, ema18S = {}, bbUS = {}, bbLS = {}, rsiS = {}, store = {};
   const layout = { background: { color: '#131722' }, textColor: '#d1d4dc' };
   const grid = { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } };
@@ -81,7 +77,10 @@
     s.ema6 = e6; s.ema18 = e18; s.bbU = bU; s.bbL = bL; s.rsi = rsi; s.p6 = p6; s.p18 = p18; s.ag = ag; s.al = al;
   }
 
-  function handleMessage(e) {
+  const ws = new WebSocket(`wss://${location.host}/ws`);
+  ws.onopen = () => document.getElementById('status').innerText = "Connected. Streaming...";
+  ws.onclose = () => document.getElementById('status').innerText = "Disconnected.";
+  ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
     const sym = msg.symbol;
     if (!series[sym]) createChart(sym);
@@ -101,18 +100,7 @@
       const f = fmt(msg.forming);
       if (f && !isNaN(f.close)) series[sym].update(f);
     }
-  }
-
-  const wsA = new WebSocket(WS_URL_A);
-  wsA.onopen = () => console.log("Instance A connected");
-  wsA.onmessage = handleMessage;
-
-  const wsB = new WebSocket(WS_URL_B);
-  wsB.onopen = () => {
-    console.log("Instance B connected");
-    document.getElementById('status').innerText = "Connected to both instances.";
   };
-  wsB.onmessage = handleMessage;
 </script>
 </body>
 </html>
