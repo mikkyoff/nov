@@ -20,34 +20,32 @@ DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
 DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010]
 
-# 20 SSIDs (2 per proxy)
-SSIDS = [os.environ.get(f"SSID_{i}") for i in range(20)]
+# This instance reads SSID_0 through SSID_9
+SSIDS = [os.environ.get(f"SSID_{i}") for i in range(10)]
 
-# 40 Valid Assets, split into 20 pairs (2 per SSID)
-ASSET_PAIRS = [
-    ["ETHUSD_otc", "LINK_otc"],
-    ["SOL-USD_otc", "MATIC_otc"],
-    ["TON-USD_otc", "TRX-USD_otc"],
-    ["LTCUSD_otc", "DOGE_otc"],
-    ["AVAX_otc", "BITB_otc"],
-    ["BNB-USD_otc", "BTCUSD_otc"],
-    ["DOTUSD_otc", "ADA-USD_otc"],
-    ["AMD_otc", "COIN_otc"],
-    ["PLTR_otc", "GME_otc"],
-    ["MARA_otc", "VIX_otc"],
-    ["AAPL_otc", "AXP_otc"],
-    ["BA_otc", "CSCO_otc"],
-    ["FB_otc", "XOM_otc"],
-    ["INTC_otc", "JNJ_otc"],
-    ["MCD_otc", "MSFT_otc"],
-    ["PFE_otc", "TSLA_otc"],
-    ["AMZN_otc", "BABA_otc"],
-    ["CITI_otc", "TWITTER_otc"],
-    ["VISA_otc", "NFLX_otc"],
-    ["FDX_otc", "AUS200_otc"]
+INSTANCE_ID = os.environ.get("INSTANCE_ID", "A").upper()
+
+# All 40 valid assets, split into pairs
+ALL_PAIRS = [
+    ["ETHUSD_otc", "LINK_otc"], ["SOL-USD_otc", "MATIC_otc"],
+    ["TON-USD_otc", "TRX-USD_otc"], ["LTCUSD_otc", "DOGE_otc"],
+    ["AVAX_otc", "BITB_otc"], ["BNB-USD_otc", "BTCUSD_otc"],
+    ["DOTUSD_otc", "ADA-USD_otc"], ["AMD_otc", "COIN_otc"],
+    ["PLTR_otc", "GME_otc"], ["MARA_otc", "VIX_otc"],
+    ["AAPL_otc", "AXP_otc"], ["BA_otc", "CSCO_otc"],
+    ["FB_otc", "XOM_otc"], ["INTC_otc", "JNJ_otc"],
+    ["MCD_otc", "MSFT_otc"], ["PFE_otc", "TSLA_otc"],
+    ["AMZN_otc", "BABA_otc"], ["CITI_otc", "TWITTER_otc"],
+    ["VISA_otc", "NFLX_otc"], ["FDX_otc", "AUS200_otc"]
 ]
 
-# Pre-populate the store so the frontend always knows about all assets
+# Instance A gets the first 10 pairs, Instance B gets the last 10 pairs
+if INSTANCE_ID == "A":
+    ASSET_PAIRS = ALL_PAIRS[:10]
+else:
+    ASSET_PAIRS = ALL_PAIRS[10:]
+
+# Pre-populate the store for this instance's assets
 candle_store = {asset: [] for pair in ASSET_PAIRS for asset in pair}
 subscribers: list[WebSocket] = []
 
@@ -138,9 +136,9 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Test 13: 20 SSIDs on 10 proxy IPs launching (10s stagger)...")
-    for i in range(20):
-        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 10))
+    print(f"[lifespan] Instance {INSTANCE_ID}: launching {len(ASSET_PAIRS)} SSID pairs (10s stagger)...")
+    for i in range(len(ASSET_PAIRS)):
+        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"{INSTANCE_ID}_SSID_{i}", delay=i * 10))
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -148,7 +146,7 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/health")
 async def health():
     active = [k for k, v in candle_store.items() if v]
-    return JSONResponse({"status": "ok", "assets": active, "count": len(active)})
+    return JSONResponse({"status": "ok", "instance": INSTANCE_ID, "assets": active, "count": len(active)})
 
 @app.get("/egress-check")
 async def egress_check():
