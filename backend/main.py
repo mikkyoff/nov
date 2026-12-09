@@ -18,25 +18,41 @@ N_CLOSED = 100
 DECODO_USER = "spgrhs0170"
 DECODO_PASS = "oq9ie0GowL6fSf8qO+"
 DECODO_HOST = "dc.decodo.com"
-# Only using the first 9 proxy ports
-DECODO_PORTS = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009]
 
-# 9 SSIDs
+INSTANCE_ID = os.environ.get("INSTANCE_ID", "A").upper()
+
+# Both instances use the same 5 ports. That means each proxy IP will have
+# exactly 2 SSIDs total (one from A, one from B), which is the tested-safe ratio.
+DECODO_PORTS = [10001, 10002, 10003, 10004, 10005]
+
+# 9 SSIDs per instance
 SSIDS = [os.environ.get(f"SSID_{i}") for i in range(9)]
 
-# 18 Valid Assets (2 per SSID)
-# Replaced invalid stocks with known-valid forex/crypto pairs
-ASSET_PAIRS = [
-    ["AUDUSD_otc", "EURCHF_otc"],
-    ["EURGBP_otc", "GBPUSD_otc"],
-    ["USDJPY_otc", "USDCAD_otc"],
-    ["NZDUSD_otc", "AUDJPY_otc"],
-    ["AUDCAD_otc", "AUDCHF_otc"],
-    ["EURJPY_otc", "EURNZD_otc"],
-    ["CADJPY_otc", "CHFJPY_otc"],
-    ["EURHUF_otc", "CHFNOK_otc"],
-    ["EURRUB_otc", "USDRUB_otc"]
-]
+# 18 assets per instance (2 per SSID)
+if INSTANCE_ID == "A":
+    ASSET_PAIRS = [
+        ["AUDUSD_otc", "EURCHF_otc"],
+        ["EURGBP_otc", "GBPUSD_otc"],
+        ["USDJPY_otc", "USDCAD_otc"],
+        ["NZDUSD_otc", "AUDJPY_otc"],
+        ["AUDCAD_otc", "AUDCHF_otc"],
+        ["EURJPY_otc", "EURNZD_otc"],
+        ["CADJPY_otc", "CHFJPY_otc"],
+        ["EURHUF_otc", "CHFNOK_otc"],
+        ["EURRUB_otc", "USDRUB_otc"],
+    ]
+else:
+    ASSET_PAIRS = [
+        ["ETHUSD_otc", "LINK_otc"],
+        ["SOL-USD_otc", "MATIC_otc"],
+        ["TON-USD_otc", "TRX-USD_otc"],
+        ["LTCUSD_otc", "DOGE_otc"],
+        ["AVAX_otc", "BITB_otc"],
+        ["BNB-USD_otc", "BTCUSD_otc"],
+        ["DOTUSD_otc", "ADA-USD_otc"],
+        ["XAGUSD_otc", "XAUUSD_otc"],
+        ["XNGUSD_otc", "UKBrent_otc"],
+    ]
 
 candle_store = {asset: [] for pair in ASSET_PAIRS for asset in pair}
 subscribers: list[WebSocket] = []
@@ -105,12 +121,12 @@ async def stream_aligned_candles(client: PocketOptionAsync, symbol: str):
             print(f"[{symbol}] aligned stream error: {e!r}. Backing off 15s...")
             await asyncio.sleep(15)
 
-async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, delay: int):
+async def run_ssid(proxy_slot: int, ssid: str, assets: list[str], label: str, delay: int):
     await asyncio.sleep(delay)
     if not ssid:
         print(f"[{label}] SSID not set. Skipping.")
         return
-    port = DECODO_PORTS[proxy_idx]
+    port = DECODO_PORTS[proxy_slot]
     proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{port}"
     config = Config(proxy=proxy_url)
     print(f"[{label}] Connecting via proxy port {port}...")
@@ -128,9 +144,11 @@ async def run_ssid(proxy_idx: int, ssid: str, assets: list[str], label: str, del
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("[lifespan] Test 14: 9 SSIDs on 9 proxy IPs launching (10s stagger)...")
+    print(f"[lifespan] Instance {INSTANCE_ID}: 9 SSIDs, 18 assets, 5 proxy IPs (2 SSIDs per IP on 4 IPs, 1 SSID on the 5th)...")
     for i in range(9):
-        asyncio.create_task(run_ssid(i, SSIDS[i], ASSET_PAIRS[i], f"SSID_{i}", delay=i * 10))
+        # proxy_slot: 0,0,1,1,2,2,3,3,4 -> 2 SSIDs on ports 0-3, 1 SSID on port 4
+        proxy_slot = i // 2 if i < 8 else 4
+        asyncio.create_task(run_ssid(proxy_slot, SSIDS[i], ASSET_PAIRS[i], f"{INSTANCE_ID}_SSID_{i}", delay=i * 10))
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -138,11 +156,11 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/health")
 async def health():
     active = [k for k, v in candle_store.items() if v]
-    return JSONResponse({"status": "ok", "assets": active, "count": len(active)})
+    return JSONResponse({"status": "ok", "instance": INSTANCE_ID, "assets": active, "count": len(active)})
 
 @app.get("/egress-check")
 async def egress_check():
-    proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:10001"
+    proxy_url = f"http://{DECODO_USER}:{DECODO_PASS}@{DECODO_HOST}:{DECODO_PORTS[0]}"
     result = {}
     try:
         async with httpx.AsyncClient(timeout=10.0) as c:
